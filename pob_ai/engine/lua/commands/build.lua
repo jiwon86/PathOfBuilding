@@ -996,6 +996,16 @@ commands["build.import_poe2_build"] = function(params)
 			slotByInvId[invKey] = pobSlotName
 		end
 	end
+	-- PoE 2 1.0 어쌔신 프로스페로의 동전 슬롯(InventorySlots.lua 미수록 대비 폴백)
+	for idx = 1, 2 do
+		local pobSlotName = "Prospero's Coin " .. tostring(idx)
+		if build.itemsTab and build.itemsTab.slots and build.itemsTab.slots[pobSlotName] then
+			local invKey = "assassincoin" .. tostring(idx)
+			slotByKey[invKey .. ":0"] = slotByKey[invKey .. ":0"] or pobSlotName
+			slotByInvId[invKey] = slotByInvId[invKey] or pobSlotName
+			slotByInvId[pobSlotName:lower()] = slotByInvId[pobSlotName:lower()] or pobSlotName
+		end
+	end
 
 	local uniqueTitles = { }
 	for _, item in pairs(launch.main.uniqueDB and launch.main.uniqueDB.list or { }) do

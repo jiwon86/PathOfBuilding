@@ -16,6 +16,8 @@ const POE2_SLOT_ART: Record<string, string> = {
   flaskLife: "Art/2DItems/Flasks/Basetypes/FlaskLife03.webp",
   flaskMana: "Art/2DItems/Flasks/Basetypes/FlaskMana02.webp",
   charm: "Art/2DItems/Charms/Basetypes/ThawingCharm.webp",
+  coin1: "Art/2DItems/Jewels/ShadowProsperosCoin1.webp",
+  coin2: "Art/2DItems/Jewels/ShadowProsperosCoin2.webp",
   jewel: "Art/2DItems/Jewels/RubyJewel.webp",
 };
 
@@ -47,6 +49,7 @@ function resolveSlotKey(slotName: string): string {
   if (s.includes("belt")) return "belt";
   if (s.includes("boot")) return "boots";
   if (s.includes("charm")) return "charm";
+  if (s.includes("coin")) return s.includes("2") ? "coin2" : "coin1";
   if (s.includes("flask")) {
     // 2번 플라스크는 마나 플라스크, 나머지는 생명력 플라스크 대표 이미지 사용
     return s.includes("2") || s.includes("mana") ? "flaskMana" : "flaskLife";

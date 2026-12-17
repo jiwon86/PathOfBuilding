@@ -406,10 +406,10 @@ function M.describe(spec, node, withPath)
 		end
 	end
 	if node.alloc and not M.isStart(node) then
-		-- The allocated nodes that are only connected to the tree through this one and go when it goes.
+		-- 현재 실제로 할당된 하위 의존 노드만 수집한다(PoB2의 미할당 unlockConstraint 노드가 depends에 섞이는 현상 차단).
 		info.dependents = support.array()
 		for _, dependent in ipairs(node.depends) do
-			if dependent ~= node then
+			if dependent ~= node and dependent.alloc then
 				info.dependents[#info.dependents + 1] = dependent.id
 			end
 		end

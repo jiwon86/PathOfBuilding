@@ -36,6 +36,7 @@ const POE1_EQUIPMENT_SLOTS = [
 const POE2_FLASK_SLOTS = ["Flask 1", "Flask 2"];
 const POE1_FLASK_SLOTS = ["Flask 1", "Flask 2", "Flask 3", "Flask 4", "Flask 5"];
 const POE2_CHARM_SLOTS = ["Charm 1", "Charm 2", "Charm 3"];
+const POE2_COIN_SLOTS = ["Prospero's Coin 1", "Prospero's Coin 2"];
 
 function ensureStandardSlots(snapshot: GuideStageSnapshot): SlotEntry[] {
   const byName = new Map<string, SlotEntry>();
@@ -80,6 +81,7 @@ export function snapshotToBuildState(
   const eqSlots = isPoe2 ? POE2_EQUIPMENT_SLOTS : POE1_EQUIPMENT_SLOTS;
   const flaskSlots = isPoe2 ? POE2_FLASK_SLOTS : POE1_FLASK_SLOTS;
   const charmSlots = isPoe2 ? POE2_CHARM_SLOTS : [];
+  const coinSlots = isPoe2 ? POE2_COIN_SLOTS : [];
 
   return {
     sessionId: `guide:${guideId}:${snapshot.snapshotId}`,
@@ -88,6 +90,7 @@ export function snapshotToBuildState(
       equipmentSlots: eqSlots,
       flaskSlots,
       charmSlots,
+      coinSlots,
       hasClusters: !isPoe2,
       hasSpirit: isPoe2,
       hasRunes: isPoe2,

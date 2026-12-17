@@ -20,8 +20,9 @@ const CLASS_TYPES = {
   Warstaff: 'Quarterstaff', TrapTool: 'Trap Tool', LifeFlask: 'Flask', ManaFlask: 'Flask', UtilityFlask: 'Charm',
 };
 const ITEM_DOMAIN = 1, FLASK_CHARM_DOMAIN = 2, JEWEL_DOMAIN = 11, DESECRATED_DOMAIN = 28;
-const BASE_DOMAINS = new Set([ITEM_DOMAIN, FLASK_CHARM_DOMAIN, JEWEL_DOMAIN]);
-const MOD_DOMAINS = new Set([...BASE_DOMAINS, DESECRATED_DOMAIN]);
+const COIN_DOMAIN = 40;
+const OVERLAY_BASE_DOMAINS = new Set([ITEM_DOMAIN, FLASK_CHARM_DOMAIN, JEWEL_DOMAIN]);
+const BASE_DOMAINS = new Set([...OVERLAY_BASE_DOMAINS, COIN_DOMAIN]);
 const STAT_SLOTS = Array.from({ length: 8 }, (_, i) => 'Stat' + (i + 1));
 const CSD = 'Data/StatDescriptions/stat_descriptions.csd';
 const TABLES = {
@@ -89,20 +90,22 @@ export async function inheritedTags(name, read, cache = new Map(), ancestors = n
   return result;
 }
 
-function craftingFamily(row, classes) {
-  if (row.Unmodifiable || !BASE_DOMAINS.has(row.ModDomain)) return null;
+function craftingFamily(row, classes, domains) {
+  if (row.Unmodifiable || !domains.has(row.ModDomain)) return null;
   const itemClass = lookup(classes, row.ItemClass);
+  // 동전은 장비와 같은 default 태그를 쓰지만 전용 도메인에서만 옵션을 뽑는다.
+  if (row.ModDomain === COIN_DOMAIN) return "Prospero's Coin";
   const family = CLASS_TYPES[itemClass] ?? itemClass;
   return ITEM_TYPES.has(family) ? family : null;
 }
 
-function collectBases(tables, templates, koNames) {
+function collectBases(tables, templates, koNames, domains) {
   const weapons = new Map(tables.WeaponTypes.map(row => [row.BaseItemType, row]));
   const armours = new Map(tables.ArmourTypes.map(row => [row.BaseItemType, row]));
   const attributes = new Map(tables.AttributeRequirements.map(row => [row.BaseItemType, row]));
   const result = [];
   for (const [index, row] of tables.BaseItemTypes.entries()) {
-    let family = craftingFamily(row, tables.ItemClasses);
+    let family = craftingFamily(row, tables.ItemClasses, domains);
     if (!family) continue;
     const tags = new Set([...templates.get(row.InheritsFrom), ...row.Tags.map(i => lookup(tables.Tags, i))]);
     for (const i of row.Implicit_Mods) {
@@ -184,11 +187,12 @@ export function linkDescriptions(bytes, mods) {
   return descriptions;
 }
 
-export function buildPilot(tables, templates, ko, csd) {
-  const bases = collectBases(tables, templates, ko.BaseItemTypes);
+export function buildPilot(tables, templates, ko, csd, domains = BASE_DOMAINS) {
+  const bases = collectBases(tables, templates, ko.BaseItemTypes, domains);
   const catalogue = [];
   for (const [index, row] of tables.Mods.entries()) {
-    if (MOD_DOMAINS.has(row.Domain) && (row.GenerationType === 1 || row.GenerationType === 2)) {
+    if ((domains.has(row.Domain) || row.Domain === DESECRATED_DOMAIN) &&
+      (row.GenerationType === 1 || row.GenerationType === 2)) {
       catalogue.push(affix(row, index, tables, ko.Mods));
     }
   }
@@ -217,7 +221,9 @@ export function buildPilot(tables, templates, ko, csd) {
 
 async function main() {
   const { values } = parseArgs({ options: { archive: { type: 'string' }, 'runtime-dir': { type: 'string' },
-    schema: { type: 'string' }, out: { type: 'string' } } });
+    schema: { type: 'string' }, out: { type: 'string' }, 'pob-024-overlay': { type: 'boolean' } } });
+  // 0.24 기준 오버레이 재생성 시 최초 릴리스와 같은 템플릿과 지문을 사용한다.
+  const domains = values['pob-024-overlay'] ? OVERLAY_BASE_DOMAINS : BASE_DOMAINS;
   const runtime = await loadDatRuntime(values['runtime-dir'], values.schema);
   if (runtime.schema.version !== runtime.schemaModule.SCHEMA_VERSION) throw new Error('Unsupported DAT schema version');
   const stat = await fs.stat(values.archive);
@@ -243,7 +249,7 @@ async function main() {
       return bytes;
     };
     for (const row of tables.BaseItemTypes) {
-      if (craftingFamily(row, tables.ItemClasses)) {
+      if (craftingFamily(row, tables.ItemClasses, domains)) {
         await inheritedTags(row.InheritsFrom, readTemplate, templates);
       }
     }
@@ -254,13 +260,17 @@ async function main() {
       provenance: { copyright: 'Grinding Gear Games', archive: { format: disk ? 'bundles2' : 'ggpk',
         size: stat.isFile() ? stat.size : null, lastModifiedUtc: stat.mtime.toISOString() },
         datSchemaVersion: runtime.schema.version, schemaSha256: digest(await fs.readFile(values.schema)), sources },
-      scope: { bases: 'Modifiable bases in crafting domains 1, 2 and 11: equipment, regular single-colour jewels, flasks and charms in BaseItemTypes. Static definitions do not establish availability in play.',
-        mods: 'Positive first-match eligibility on a compatible base. Domains 1, 2, 11 and 28 cover equipment, flasks/charms, jewels and desecrated affixes. Item-level filtering is separate.',
+      scope: { bases: domains.has(COIN_DOMAIN)
+          ? "Modifiable bases in crafting domains 1, 2, 11 and 40: equipment, regular single-colour jewels, flasks, charms and Prospero's Coins in BaseItemTypes. Static definitions do not establish availability in play."
+          : 'Modifiable bases in crafting domains 1, 2 and 11: equipment, regular single-colour jewels, flasks and charms in BaseItemTypes. Static definitions do not establish availability in play.',
+        mods: domains.has(COIN_DOMAIN)
+          ? 'Positive first-match eligibility on a compatible base. Domains 1, 2, 11, 28 and 40 cover equipment, flasks/charms, jewels, desecrated and coin affixes. Item-level filtering is separate.'
+          : 'Positive first-match eligibility on a compatible base. Domains 1, 2, 11 and 28 cover equipment, flasks/charms, jewels and desecrated affixes. Item-level filtering is separate.',
         tier: 'Derived per base tag set, affix type, ModType and ordered stat IDs; rank 1 is the highest distinct minimum item level.',
         weights: 'spawnWeight is the first matching integer in Mods.SpawnWeight_Values; weight includes the first matching generation multiplier / 100. Client eligibility does not provide server-side roll probabilities.',
         descriptions: 'Original English and Korean CSD variants including value predicates and transforms; referenced by descriptionIds.',
         baseRequirements: 'Attributes from AttributeRequirements. Comparable level uses drop level above 2 for flasks/charms or above 4 for bases with weapon/armour/attribute data, and floor(0.8 x implicit mod level), minimum 1.' },
-      ...buildPilot(tables, templates, ko, csd) };
+      ...buildPilot(tables, templates, ko, csd, domains) };
     await fs.writeFile(values.out, JSON.stringify(pack));
   } finally {
     await source.close();

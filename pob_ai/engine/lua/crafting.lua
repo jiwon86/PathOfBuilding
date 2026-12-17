@@ -33,7 +33,7 @@ end
 -- Affix type to the item field that holds the chosen affixes of that type, prefixes first.
 local AFFIX_LISTS = { { type = "Prefix", field = "prefixes" }, { type = "Suffix", field = "suffixes" } }
 -- These have no quality (makeItem).
-local NO_QUALITY = { Amulet = true, Belt = true, Jewel = true, Quiver = true, Ring = true, Graft = true }
+local NO_QUALITY = { Amulet = true, Belt = true, Jewel = true, Quiver = true, Ring = true, Graft = true, ["Prospero's Coin"] = true }
 
 local function isCraftable(base)
 	-- Tinctures and charms, magic only like flasks, are not made here.

@@ -73,6 +73,8 @@ local function slotKind(slot)
 		return "flask"
 	elseif slot.slotName:match("^Charm") then
 		return "charm"
+	elseif slot.slotName:match("^Prospero's Coin") then
+		return "coin"
 	end
 	return "equipment"
 end

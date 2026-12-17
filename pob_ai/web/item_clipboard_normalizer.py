@@ -122,12 +122,14 @@ _TYPES = {
     "생명력 플라스크": "Flask",
     "마나 플라스크": "Flask",
 }
+_POE2_COIN = "Prospero's Coin"
 _CLASSES = {
     "Focus": "Foci",
     "Staff": "Staves",
     "Quarterstaff": "Quarterstaves",
     "Boots": "Boots",
     "Gloves": "Gloves",
+    _POE2_COIN: "Coin",
 }
 _SPECIAL_CLASSES = {
     "버클러": "Bucklers",
@@ -143,9 +145,14 @@ _POE2_SUBCLASSES = {
     "초월의 팔": ("Transcendent Limb", "Transcendent Arm", "Arm"),
     "초월의 다리": ("Transcendent Limb", "Transcendent Leg", "Leg"),
     "낚싯대": ("Fishing Rod", "Fishing Rods", "Fishing Rod"),
-    "동전": ("Prospero's Coin", "Coin", "Prospero's Coin"),
+    "동전": (_POE2_COIN, "Coin", _POE2_COIN),
 }
-_AFFIX_POOLS = {"Flask": "flask", "Charm": "charm", "Jewel": "jewel"}
+_AFFIX_POOLS = {
+    "Flask": "flask",
+    "Charm": "charm",
+    "Jewel": "jewel",
+    _POE2_COIN: "coin",
+}
 # The index calls even Abyss, Cluster, Time-Lost and Timeless bases Jewel.
 # db.export_affixes uses the same three defence codes for ordinary
 # attribute jewels in both games.
@@ -308,7 +315,7 @@ _POE2_MARKS = {
 _ADVANCED = re.compile(
     r"\{\s*(?:(분열된|모독[된됨]?|훼손[된됨]?|제작된|Fractured|Desecrated|Crafted)\s+)?"
     r"(접두어?|접미어?|Prefix|Suffix|고정|암시적|태생|Implicit|고유|Unique|룬|Rune)"
-    r'(?: 속성 부여| 속성| Modifier| 옵션)?(?: "([^"]+)")?'
+    r'(?: 속성 부여| 속성| Modifier| 옵션)?(?: "([^"]*)")?'
     # 한국어 ModDescriptionLineTierLevel·RankLevel·Level은 이름에 붙여 쓴다.
     r"(?: ?\((?:(?:등급|티어|Tier):\s*(\d+)|(?:단계|Rank):\s*(\d+))"
     r"(?:, (?:레벨|Lvl):\s*(\d+))?\)| ?\((?:레벨|Lvl):\s*(\d+)\))?"
@@ -973,8 +980,17 @@ class _Catalog:
                 kind = "Quarterstaff"
             if entry.get("slotGroup") == "weapon":
                 self.weapon_types.add(kind)
+            entry_name = entry.get("name", entry["baseName"])
+            # 동전 두 종은 그림만 다르다. 태생 옵션이나 요구 레벨이 다르면 구별한다.
+            coin_art = (
+                game == "poe2"
+                and entry.get("kind") == "base"
+                and kind == entry["baseName"] == _POE2_COIN
+                and entry_name in (f"{_POE2_COIN} (#1)", f"{_POE2_COIN} (#2)")
+                and not entry.get("summaryLines")
+            )
             item = _Item(
-                entry.get("name", entry["baseName"]),
+                _POE2_COIN if coin_art else entry_name,
                 entry["baseName"],
                 kind,
                 tuple(_signature(s) for s in entry.get("summaryLines", ())),
@@ -996,7 +1012,7 @@ class _Catalog:
                             self.base_skills[line].add(_Stat(line))
             for name in (
                 entry.get("nameKo"),
-                item.name,
+                entry_name,
                 item.base if not item.unique_id else None,
                 data["items"].get(item.name),
             ):
@@ -1032,14 +1048,20 @@ class _Catalog:
             exact_case = pool == "desecrated" or pool in _AFFIX_POOLS.values()
             for tier in family["tiers"]:
                 labels = [s for s in (tier["affix"], tier.get("affixKo")) if s]
+                if pool == "coin" and family["type"] == "Prefix" and not tier["affix"]:
+                    # 동전 접두어는 이름이 없으므로 효과와 태그로 검증한다.
+                    labels.append("")
                 if pool != "desecrated" and family["type"] == "Suffix":
                     self.magic_suffixes.update(" " + s for s in labels)
+                stats = tier["stats"]
+                if pool == "coin" and len(stats) > 1:
+                    # 관통처럼 PoB에서 두 줄로 나뉜 단일 효과도 번역 사전과 대조한다.
+                    stats = [*stats, "\n".join(stats)]
                 affix = _Affix(
                     tier["id"],
                     tier["affix"],
                     frozenset(
-                        _affix_signature(s, exact_case=exact_case)
-                        for s in tier["stats"]
+                        _affix_signature(s, exact_case=exact_case) for s in stats
                     ),
                     frozenset(family["tags"]),
                     exact_case,
@@ -1119,6 +1141,14 @@ class _Catalog:
         return _prefer_identified(candidates)
 
     def _magic_bases(self, title: str) -> set[_Item]:
+        # '석탄 화부'는 동전 제목에서만 인정한다. 접미어 표식은 공식 명칭 '석탄 때기'를 쓴다.
+        if self.game == "poe2" and title == "프로스페로의 동전 - 석탄 화부":
+            suffixes = self.affixes.get((_POE2_COIN, "Suffix", "Coal Stoker"), ())
+            if any(
+                a.mod_id == "AssassinCoinCoalStoker1" and a.name == "- Coal Stoker"
+                for a in suffixes
+            ):
+                title = "프로스페로의 동전 - Coal Stoker"
         # "of" can belong to a base (Fists of Stone), and some suffixes
         # don't start with "of". Split only at published label boundaries.
         candidates: set[_Item] = set()
@@ -1987,6 +2017,14 @@ class _KoreanItem:
                 }
         if self.affixes:
             options = {c for c in options if any(a.matches(c.en) for a in self.affixes)}
+        elif self.kind == _POE2_COIN and scope == "explicit":
+            # 일반 복사에서도 동전 접사 목록에 있는 효과만 허용한다.
+            options = {
+                c
+                for c in options
+                if self.type_stats
+                and _affix_signature(c.en, exact_case=True) in self.type_stats
+            }
         elif scope == "rune" and len(options) > 1:
             known = {c for c in options if _signature(c.en) in self.catalog.rune_stats}
             if len(known) == 1:
@@ -2102,9 +2140,10 @@ class _KoreanItem:
             )
             return
         stat = next(iter(options))
-        if self.affixes and self.affix_mark == "desecrated":
-            # Several distinct Abyss modifiers share a name and tags. All
-            # lines under one header must still belong to the same modifier.
+        if self.affixes and (
+            self.affix_mark == "desecrated" or self.kind == _POE2_COIN
+        ):
+            # 이름과 태그가 같은 심연 또는 동전 접사도 한 표식 아래에서는 모두 같은 접사여야 한다.
             self.affixes = {a for a in self.affixes if a.matches(stat.en)}
         self.record_effect(i, stat, scope, mark, unscalable=unscalable)
 
@@ -2204,7 +2243,13 @@ class _KoreanItem:
                 i, "이 게임의 룬 효과는 지원하지 않습니다", category="rune_conflict"
             )
             return
-        if name:
+        if name == "" and (
+            self.affix_kind != _POE2_COIN or self.section != "Prefix" or qualifier
+        ):
+            self.section = "invalid"
+            self.hold(i, "이 접사에는 빈 이름을 사용할 수 없습니다")
+            return
+        if name is not None:
             labels = (
                 {_TAGS.get(t.strip(), t.strip().lower()) for t in tags.split(",")}
                 if tags

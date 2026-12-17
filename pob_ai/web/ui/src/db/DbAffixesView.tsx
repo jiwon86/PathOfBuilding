@@ -114,9 +114,9 @@ const AFFIX_CATEGORIES: readonly AffixCategoryDef[] = [
   },
   {
     key: "consumable",
-    ko: "주얼·소모품",
-    en: "Jewels & Flasks",
-    types: ["Jewel", "Flask", "Charm"],
+    ko: "주얼·소모품·동전",
+    en: "Jewels, Flasks & Coins",
+    types: ["Jewel", "Flask", "Charm", "Prospero's Coin"],
     slots: ["jewel", "flask", "charm", "other"],
   },
 ];
@@ -162,6 +162,7 @@ const ITEM_TYPE_KO: Record<string, string> = {
   Jewel: "주얼",
   Flask: "플라스크",
   Charm: "부적",
+  "Prospero's Coin": "프로스페로의 동전",
 };
 
 // 하위 방어·주얼 베이스 정렬 순서 (단일 속성 -> 2중 -> 3중 -> 수호 -> 주얼)
@@ -254,6 +255,7 @@ const POOL_LABELS: Record<DbAffixPool, [string, string]> = {
   jewel: ["주얼", "Jewel"],
   flask: ["플라스크", "Flask"],
   charm: ["부적", "Charm"],
+  coin: ["동전", "Coin"],
 };
 
 const FEATURED_TAGS = FEATURED_AFFIX_TAGS;

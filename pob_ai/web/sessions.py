@@ -2873,6 +2873,7 @@ class WebSessionManager:
                 "equipmentSlots": list(e.profile.equipment_slots),
                 "flaskSlots": list(e.profile.flask_slots),
                 "charmSlots": list(e.profile.charm_slots),
+                "coinSlots": list(e.profile.coin_slots),
                 "hasClusters": e.profile.has_clusters,
                 "hasSpirit": e.profile.has_spirit,
                 "hasRunes": e.profile.has_runes,

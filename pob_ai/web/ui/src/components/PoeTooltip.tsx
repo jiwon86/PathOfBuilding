@@ -1000,6 +1000,7 @@ const ITEM_TYPE_KO: Record<string, string> = {
   Belt: "허리띠",
   Flask: "플라스크",
   Charm: "참",
+  "Prospero's Coin": "프로스페로의 동전",
   Jewel: "주얼",
   Wand: "마법봉",
   Staff: "지팡이",

@@ -16,6 +16,8 @@ const SLOT_LABELS_KO: Record<string, string> = {
   Gloves: "장갑",
   Belt: "허리띠",
   Boots: "장화",
+  "Prospero's Coin 1": "프로스페로의 동전 1",
+  "Prospero's Coin 2": "프로스페로의 동전 2",
 };
 
 // PoE 2 공식 일본어 장비 슬롯 명칭(rows.ts 패싯 용어와 일치)
@@ -35,6 +37,8 @@ const SLOT_LABELS_JA: Record<string, string> = {
   Gloves: "手袋",
   Belt: "ベルト",
   Boots: "靴",
+  "Prospero's Coin 1": "プロスペロのコイン 1",
+  "Prospero's Coin 2": "プロスペロのコイン 2",
 };
 
 const ABYSSAL_SOCKET_RE = /^(.+?)\s+Abyssal Socket(?:\s+(\d+))?$/;
@@ -58,6 +62,7 @@ export function equipmentSlotLabel(name: string, langOrIsKo: boolean | LocaleId)
       name
         .replace(/^Flask /, "플라스크 ")
         .replace(/^Charm /, "호신부 ")
+        .replace(/^Prospero's Coin /, "프로스페로의 동전 ")
         .replace(/^Jewel /, "주얼 소켓 ")
         .replace("Abyssal Socket", "심연 소켓")
     );
@@ -67,6 +72,7 @@ export function equipmentSlotLabel(name: string, langOrIsKo: boolean | LocaleId)
     name
       .replace(/^Flask /, "フラスコ ")
       .replace(/^Charm /, "チャーム ")
+      .replace(/^Prospero's Coin /, "プロスペロのコイン ")
       .replace(/^Jewel /, "ジュエルソケット ")
       .replace("Abyssal Socket", "アビスソケット")
   );

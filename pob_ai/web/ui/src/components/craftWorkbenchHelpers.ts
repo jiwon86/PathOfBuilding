@@ -52,6 +52,7 @@ const VALID_RARITIES: readonly CraftRarity[] = ["NORMAL", "MAGIC", "RARE"];
 export function craftPoolForItemType(itemType: string | null | undefined): DbAffixPool {
   if (itemType === "Flask") return "flask";
   if (itemType === "Charm") return "charm";
+  if (itemType === "Prospero's Coin") return "coin";
   if (itemType === "Jewel") return "jewel";
   return "item";
 }
@@ -92,7 +93,7 @@ export function resolveAllowedRarities(base: SlotBaseEntry): CraftRarity[] {
     );
     if (filtered.length > 0) return filtered;
   }
-  if (base.type === "Flask" || base.type === "Charm") {
+  if (base.type === "Flask" || base.type === "Charm" || base.type === "Prospero's Coin") {
     return ["NORMAL", "MAGIC"];
   }
   const fallback = base.rarity?.toUpperCase();
@@ -193,10 +194,23 @@ export function enrichAndGroupCraftAffixes(
 
   for (const opt of affixes) {
     const meta = dbLookup.get(opt.id);
-    const displayLines = opt.lines.map((line) => {
+    // 일부 PoE 2 동전 어픽스(예: - Penetrate, From the Ashes, Sacred Rituals)는 한 문장이 2줄로 나뉘어 있어
+    // 줄별 번역이 원문 그대로 남으면 공백으로 합친 전체 문장으로 한 번 더 공식 번역을 조회한다.
+    let displayLines = opt.lines.map((line) => {
       const translated = translateLine(line);
       return translated && translated.trim() ? translated : line;
     });
+    if (
+      isKo &&
+      opt.lines.length > 1 &&
+      displayLines.every((line, idx) => line === opt.lines[idx])
+    ) {
+      const joined = opt.lines.map((line) => line.trim()).filter(Boolean).join(" ");
+      const translatedJoined = joined ? translateLine(joined) : "";
+      if (translatedJoined && translatedJoined.trim() && translatedJoined.trim() !== joined) {
+        displayLines = [translatedJoined.trim()];
+      }
+    }
     const enriched: EnrichedCraftAffix = {
       option: opt,
       displayLines,

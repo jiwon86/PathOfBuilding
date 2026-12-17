@@ -64,6 +64,8 @@ const CORE_SLOT_ORDER: Record<string, number> = {
   "Ring 2": 9,
   "Ring 3": 10,
   Belt: 11,
+  "Prospero's Coin 1": 12,
+  "Prospero's Coin 2": 13,
   "Weapon 1 Swap": 14,
   "Weapon 2 Swap": 15,
 };

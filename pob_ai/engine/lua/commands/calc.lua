@@ -195,8 +195,10 @@ local function nodeSet(spec, case, caseIndex)
 			removeNodes[node] = true
 			if includeDependents then
 				for _, dependent in ipairs(node.depends) do
-					requireScalarNode(dependent)
-					removeNodes[dependent] = true
+					if dependent.alloc then
+						requireScalarNode(dependent)
+						removeNodes[dependent] = true
+					end
 				end
 			end
 		end

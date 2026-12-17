@@ -58,6 +58,7 @@ export type CanonicalItemCategory =
   | "jewel"
   | "flask"
   | "charm"
+  | "coin"
   | "currency"
   | "rune"
   | "soul_core"
@@ -214,9 +215,9 @@ const CANNOT_USE_RE =
 
 // 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (분열/훼손/모독/제작 접두 및 PoE 2 타락 향상 포함)
 const ADV_HEADER_EN_RE =
-  /^\{\s*(?:(?:(Fractured|Desecrated|Crafted)\s+)?(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier|(Corruption Enhancement))(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(?:(Fractured|Desecrated|Crafted)\s+)?(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier|(Corruption Enhancement))(?:\s+"([^"]*)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
 const ADV_HEADER_KO_RE =
-  /^\{\s*(?:(?:(분열된?|(?:모독|훼손)[된됨]?|제작된?)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?|(타락 향상))(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(?:(분열된?|(?:모독|훼손)[된됨]?|제작된?)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?|(타락 향상))(?:\s+"([^"]*)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
 // PoE 2 1.0.0.4 공식 일본어 ClientStrings(ModDescriptionLine*) 기반 고급 복사 헤더 패턴
 // 주의: ランク(Rank)와 レベル(Lvl)는 ティア(Tier)와 별개 개념이므로 ティア만 tier 그룹(5번)으로 캡처한다.
 const ADV_HEADER_JA_RE =
@@ -276,6 +277,7 @@ const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
   [/^(?:jewels?|abyss jewels?|주얼|ジュエル|アビスジュエル)$/i, "jewel"],
   [/^(?:life flasks?|mana flasks?|utility flasks?|flasks?|생명력 플라스크|마나 플라스크|특수 플라스크|플라스크|ライフフラスコ|マナフラスコ|フラスコ)$/i, "flask"],
   [/^(?:charms?|호신부|チャーム)$/i, "charm"],
+  [/^(?:coins?|동전|コイン)$/i, "coin"],
   [/^(?:socketables?|runes?|룬|장착물)$/i, "rune"],
   [/^(?:soul cores?|영혼 핵)$/i, "soul_core"],
   [/^(?:stackable currency|currency|omens?|essences?|catalysts?|fragments?|map fragments?|breachstones?|pieces|shards|화폐|중첩 가능 화폐|징조|에센스|기폭제|조각|カレンシー|スタック可能カレンシー|お告げ|マップフラグメント|ブリーチストーン|欠片|シャード)$/i, "currency"],

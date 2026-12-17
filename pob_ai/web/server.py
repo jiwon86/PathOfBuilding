@@ -556,7 +556,7 @@ def _item_slot_log_detail(slot: str | None) -> dict[str, str]:
     # 슬롯도 요청자가 입력한 값이므로 정해진 장비 슬롯 이름만 로그에 남긴다.
     if slot and re.fullmatch(
         r"Helmet|Body Armour|Gloves|Boots|Amulet|Belt|Ring [1-3]|"
-        r"Weapon [12](?: Swap| Set 3)?|Flask [1-5]|Charm [1-3]",
+        r"Weapon [12](?: Swap| Set 3)?|Flask [1-5]|Charm [1-3]|Prospero's Coin [12]",
         slot,
     ):
         return {"slot": slot}

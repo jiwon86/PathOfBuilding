@@ -16,6 +16,7 @@ from pob_ai.scripts.ggpk_runtime import (
 from pob_ai.scripts.sync_client_mods import (
     EXTRACTOR,
     OVERLAY_POLICY,
+    coin_names_pack,
     compare_catalogues,
     main,
     overlay_mods,
@@ -199,6 +200,65 @@ def test_extractor_separates_crafting_domains_classes_and_special_jewels(pilot_i
         "Trap Tool",
         "Jewel",
     }
+
+
+def test_coin_affixes_are_isolated_and_keep_zero_level_and_native_names(pilot_inputs):
+    tables, csd = deepcopy(pilot_inputs)
+    family = "Prospero's Coin"
+    tables["ItemClasses"].append({"Id": "AssassinCoin"})
+    tables["BaseItemTypes"].append(
+        {
+            **tables["BaseItemTypes"][1],
+            "Id": "Metadata/Items/AssassinCoins/AssassinCoin1",
+            "Name": family,
+            "ItemClass": 2,
+            "ModDomain": 40,
+            "Tags": [],
+        }
+    )
+    for generation, name in [(1, ""), (2, "- Enter the Dark")]:
+        tables["Mods"].append(
+            {
+                **tables["Mods"][0],
+                "Id": f"Coin{generation}",
+                "Name": name,
+                "Domain": 40,
+                "GenerationType": generation,
+                "Level": 0,
+                "SpawnWeight_Tags": [0],
+                "SpawnWeight_Values": [1],
+            }
+        )
+    pack = extract_fixture(tables, csd)
+    rows = overlay_mods(pack, {})
+    assert rows["Coin1"]["affix"] == "" and rows["Coin1"]["type"] == "Prefix"
+    assert rows["Coin2"]["affix"] == "- Enter the Dark"
+    for key in ("Coin1", "Coin2"):
+        assert rows[key]["pool"] == "coin" and rows[key]["level"] == 0
+        assert rows[key]["weights"] == {family: 1}
+    assert family not in rows["Guard"]["weights"]
+
+
+def test_coin_names_require_a_translated_suffix_and_preserve_the_original_name(pilot):
+    pack = deepcopy(pilot)
+    pack["provenance"] = {"sources": [{"path": "Mods.datc64", "sha256": "a" * 64}]}
+    prefix, suffix, _ = pack["mods"]
+    prefix.update(domain=40, name="")
+    suffix.update(
+        domain=40, type="Suffix", name="- Enter the Dark", nameKo="- 어둠 속으로"
+    )
+    pack["mods"].append({**suffix, "id": "untranslated", "nameKo": suffix["name"]})
+    names = coin_names_pack(pack)
+    assert names["mods"] == {
+        suffix["id"]: {"affix": "- Enter the Dark", "affixKo": "- 어둠 속으로"}
+    }
+    assert names["provenance"]["untranslatedIds"] == ["untranslated"]
+    suffix["nameKo"] = None
+    with pytest.raises(ValueError, match="Invalid Korean"):
+        coin_names_pack(pack)
+    suffix["name"] = ""
+    with pytest.raises(ValueError, match="Missing English"):
+        coin_names_pack(pack)
 
 
 def test_client_parser_joins_rows_and_preserves_native_order_and_localization(pilot):
@@ -441,6 +501,7 @@ def test_missing_explicit_client_fails_without_a_success_report(tmp_path, capsys
 def test_installed_client_and_real_pob_catalogue(tmp_path):
     pack_path = tmp_path / "equipment.json.gz"
     report_path = tmp_path / "report.json"
+    names_path = tmp_path / "coin_names.json.gz"
     assert (
         main(
             [
@@ -451,12 +512,22 @@ def test_installed_client_and_real_pob_catalogue(tmp_path):
                 str(pack_path),
                 "--report-out",
                 str(report_path),
+                "--coin-names-out",
+                str(names_path),
             ]
         )
         == 0
     )
     pack, digest = read_json_with_digest(pack_path)
     report = read_json(report_path)
+    names = read_json(names_path)
+    assert names["schemaVersion"] == 1 and names["game"] == "poe2"
+    assert names["mods"]["AssassinCoinEnterTheDark1"] == {
+        "affix": "- Enter the Dark",
+        "affixKo": "- 어둠 속으로",
+    }
+    assert report["coinNames"]["translated"] == len(names["mods"])
+    assert report["coverage"]["families"]["Prospero's Coin"]["sharedMods"] > 0
     assert report["provenance"]["clientExtractionSha256"] == digest
     assert all(len(s["sha256"]) == 64 for s in pack["provenance"]["sources"])
     assert len(report["provenance"]["pob"]["revision"]) == 40

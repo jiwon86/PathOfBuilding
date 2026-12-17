@@ -704,6 +704,7 @@ local AFFIX_SKIP_EQUIP_TYPES = {
 	["Jewel"] = true,
 	["Flask"] = true,
 	["Charm"] = true,
+	["Prospero's Coin"] = true,
 	["Tincture"] = true,
 	["Map"] = true,
 	["Graft"] = true,
@@ -806,12 +807,14 @@ commands["db.export_affixes"] = function()
 		jewel = { },
 		flask = { },
 		charm = { },
+		coin = { },
 	}
 	local seenProfiles = {
 		equipment = { },
 		jewel = { },
 		flask = { },
 		charm = { },
+		coin = { },
 	}
 	local allDefencesByType = { }
 	local itemTypeSet = { }
@@ -852,6 +855,8 @@ commands["db.export_affixes"] = function()
 				registerProfile("flask", "Flask", tags)
 			elseif base.type == "Charm" or base.charm then
 				registerProfile("charm", "Charm", tags)
+			elseif base.type == "Prospero's Coin" then
+				registerProfile("coin", "Prospero's Coin", tags)
 			elseif not AFFIX_SKIP_EQUIP_TYPES[base.type] and next(tags) ~= nil then
 				local itemType = base.type
 				if itemType == "Staff" and (base.subType == "Warstaff" or tags.warstaff) then
@@ -870,6 +875,7 @@ commands["db.export_affixes"] = function()
 			{ name = "jewel", kind = "jewel", source = data.itemMods and data.itemMods.Jewel },
 			{ name = "flask", kind = "flask", source = data.itemMods and data.itemMods.Flask },
 			{ name = "charm", kind = "charm", source = data.itemMods and data.itemMods.Charm },
+			{ name = "coin", kind = "coin", source = data.itemMods and data.itemMods["Prospero's Coin"] },
 		}
 	else
 		pools = {

@@ -684,7 +684,9 @@ _AFFIX_POOL_ORDER: dict[str, int] = {
     "jewel": 2,
     "flask": 3,
     "charm": 4,
+    "coin": 5,
 }
+_COIN_ITEM_TYPE = "Prospero's Coin"
 _AFFIX_INTERNAL_TAGS: frozenset[str] = frozenset(
     {"unveiled_mod", "amanamu_mod", "ulaman_mod", "kurgal_mod"}
 )
@@ -813,6 +815,37 @@ def _compact_affix_families(
     return families, total_tiers, tag_counts
 
 
+def _attach_coin_affix_names(game_history: Path, affixes: dict[str, Any]) -> None:
+    """동전 접미어의 ID와 영문명이 모두 일치할 때만 공식 한국어 이름을 보강한다."""
+    path = game_history / "client_coin_names_ko.json.gz"
+    if not path.is_file():
+        return
+    raw = json.loads(gzip.decompress(path.read_bytes()))
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("schemaVersion") != SCHEMA_VERSION
+        or raw.get("game") != "poe2"
+        or not isinstance(raw.get("mods"), Mapping)
+    ):
+        raise ValueError(f"동전 접미어 번역 형식이 올바르지 않습니다: {path.name}")
+    for family in affixes.get("families", ()):
+        if family["pool"] != "coin" or family["type"] != "Suffix":
+            continue
+        for tier in family["tiers"]:
+            name = raw["mods"].get(tier["id"])
+            if name is None:
+                continue
+            if (
+                not isinstance(name, Mapping)
+                or not isinstance(name.get("affix"), str)
+                or not isinstance(label := name.get("affixKo"), str)
+                or not label.strip()
+            ):
+                raise ValueError(f"동전 접미어 번역을 읽을 수 없습니다: {tier['id']}")
+            if name["affix"] == tier["affix"]:
+                tier.setdefault("affixKo", label.strip())
+
+
 def _apply_client_affixes_overlay(
     history_dir: Path | None,
     game: GameId,
@@ -931,7 +964,7 @@ def _apply_client_affixes_overlay(
             unpacked: dict[str, Any] = {
                 "id": mod_id,
                 "affix": str(tier.get("affix") or ""),
-                "level": int(tier.get("level") or 1),
+                "level": int(tier["level"]) if tier.get("level") is not None else 1,
                 "stats": [str(s) for s in (tier.get("stats") or ()) if str(s).strip()],
                 "tags": list(fam_tags),
                 "weights": w,
@@ -951,21 +984,25 @@ def _apply_client_affixes_overlay(
             return {k: v for k, v in weights_map.items() if k == "Charm"}
         if pool_name == "jewel":
             return {k: v for k, v in weights_map.items() if k == "Jewel"}
-        if pool_name == "desecrated":
-            return {k: v for k, v in weights_map.items() if k not in ("Flask", "Charm")}
+        if pool_name == "coin":
+            return {k: v for k, v in weights_map.items() if k == _COIN_ITEM_TYPE}
         return {
-            k: v for k, v in weights_map.items() if k not in ("Flask", "Charm", "Jewel")
+            k: v
+            for k, v in weights_map.items()
+            if k not in ("Flask", "Charm", _COIN_ITEM_TYPE)
+            and (k != "Jewel" or pool_name == "desecrated")
         }
 
     def _target_pool_entries(
         base_pool: str, weights_map: dict[str, int | float]
-    ) -> list[tuple[str, dict[str, int | float]]]:
-        if "Flask" in weights_map and "Charm" in weights_map:
-            return [
-                ("flask", {"Flask": weights_map["Flask"]}),
-                ("charm", {"Charm": weights_map["Charm"]}),
-            ]
-        return [(base_pool, weights_map)]
+    ) -> dict[str, dict[str, int | float]]:
+        if base_pool != "coin" and "Flask" in weights_map and "Charm" in weights_map:
+            return {
+                "flask": {"Flask": weights_map["Flask"]},
+                "charm": {"Charm": weights_map["Charm"]},
+            }
+        scoped = _pool_weights(base_pool, weights_map)
+        return {base_pool: scoped} if scoped else {}
 
     weighted_count = 0
     changed_count = 0
@@ -978,6 +1015,10 @@ def _apply_client_affixes_overlay(
             continue
         ov_weights = _normalize_affix_weights(ov.get("weights"))
         if not ov_weights:
+            continue
+        base_pool = str(ov.get("pool") or "item").strip()
+        targets = _target_pool_entries(base_pool, ov_weights)
+        if not targets:
             continue
         ov_defs_raw = ov.get("defences")
         ov_defs = (
@@ -1001,7 +1042,7 @@ def _apply_client_affixes_overlay(
             int(ov_level_raw)
             if isinstance(ov_level_raw, (int, float))
             and not isinstance(ov_level_raw, bool)
-            and ov_level_raw > 0
+            and (ov_level_raw > 0 or (base_pool == "coin" and ov_level_raw == 0))
             else None
         )
         is_changed = bool(ov.get("changedFromPob"))
@@ -1011,7 +1052,9 @@ def _apply_client_affixes_overlay(
         existing_pools = {p for p, _ in existing_entries}
 
         for pool_name, existing in existing_entries:
-            scoped_w = _pool_weights(pool_name, ov_weights) or ov_weights
+            if pool_name not in targets:
+                continue
+            scoped_w = targets[pool_name]
             existing["weights"] = scoped_w
             used_types.update(scoped_w.keys())
             weighted_count += 1
@@ -1057,7 +1100,6 @@ def _apply_client_affixes_overlay(
 
         # 기존 PoB 추출에 없던 항목(신규 1.0 모드, 모독 주얼 30건, 공용 풀 누락 한쪽)을 추가한다.
         if ov.get("type") in ("Prefix", "Suffix"):
-            base_pool = str(ov.get("pool") or "item").strip()
             affix_type = str(ov["type"])
             group = str(ov.get("group") or mod_id).strip()
             tags = [
@@ -1065,13 +1107,13 @@ def _apply_client_affixes_overlay(
                 for t in (ov.get("tags") or ())
                 if str(t).strip() and str(t).strip() not in _AFFIX_INTERNAL_TAGS
             ]
-            for pool_name, scoped_w in _target_pool_entries(base_pool, ov_weights):
+            for pool_name, scoped_w in targets.items():
                 if pool_name in existing_pools:
                     continue
                 new_row: dict[str, Any] = {
                     "id": mod_id,
                     "affix": str(ov.get("affix") or "").strip(),
-                    "level": ov_level or 1,
+                    "level": ov_level if ov_level is not None else 1,
                     "stats": ov_stats_en,
                     "tags": tags,
                     "weights": scoped_w,
@@ -2714,6 +2756,8 @@ def write_game_bundle(
     )
     if retired_affix_overlays:
         retired_overlays = [*retired_overlays, *retired_affix_overlays]
+    if game == "poe2" and history_dir is not None and merged_affixes is not None:
+        _attach_coin_affix_names(history_dir / game, merged_affixes)
 
     counts = {category: len(index[category]) for category in _DETAIL_CATEGORIES}
     index_payload: dict[str, Any] = {

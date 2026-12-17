@@ -301,6 +301,19 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             };
           }
         }
+        // PoE 2 프로스페로의 동전 마법 이름("Prospero's Coin - <전직 주요 노드명>") 공식 사전 결합
+        const coinDashIdx = name.indexOf(" - ");
+        if (coinDashIdx > 0) {
+          const basePart = name.slice(0, coinDashIdx).trim();
+          const suffixPart = name.slice(coinDashIdx + 3).trim();
+          if (normalizeKey(basePart) === "prospero's coin" && suffixPart) {
+            const baseHit = c.items.get(normalizeKey(basePart));
+            const nodeHit = c.nodeNames.get(normalizeKey(suffixPart));
+            if (baseHit && nodeHit) {
+              return { text: `${baseHit} - ${nodeHit}`, original: name, origin: "official" };
+            }
+          }
+        }
       }
       const mt = lookupMt(game, name);
       if (mt) return { text: mt, original: name, origin: "mt" };

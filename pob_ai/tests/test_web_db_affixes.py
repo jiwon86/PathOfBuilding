@@ -153,6 +153,95 @@ def test_poe2_exports_desecrated_jewels_without_client_overlay(
     assert rows[0]["weights"] == {"Jewel": 1}
 
 
+@pytest.mark.skipif(not has_poe2_checkout(), reason="PoE 2 체크아웃 필요")
+def test_coin_bundle_keeps_native_tiers_and_official_suffixes(tmp_path: Path) -> None:
+    """이전 클라이언트 오버레이와 동전 번역이 적용된 실제 번들을 검사한다."""
+    build_bundles(tmp_path, games=["poe2"], include_icons=False)
+    data = json.loads(gzip.decompress((tmp_path / "poe2/affixes.json.gz").read_bytes()))
+    coin = "Prospero's Coin"
+    assert data["pools"].index("coin") > data["pools"].index("charm")
+    assert {"type": coin, "slotGroup": "other", "defences": []} in data["itemTypes"]
+    tiers = {}
+    for family in data["families"]:
+        for tier in family["tiers"]:
+            weights = tier.get("weights", family["weights"])
+            if family["pool"] != "coin":
+                assert coin not in weights
+                continue
+            assert weights == {coin: 1}
+            assert tier["id"] not in tiers
+            tiers[tier["id"]] = tier
+    life = tiers["AssassinCoinPrefixMaximumLifeIncreasePercent1"]
+    assert life["level"] == 0 and life["affix"] == ""
+    assert life["stats"] == ["(3-5)% increased maximum Life"]
+    coal = tiers["AssassinCoinCoalStoker1"]
+    assert coal["level"] == 0 and coal["affix"] == "- Coal Stoker"
+    assert coal["affixKo"] == "- 석탄 때기"
+    assert coal["stats"] == ["+(10-12)% to all Elemental Resistances"]
+
+
+def test_active_overlay_scopes_coin_weights_and_keeps_level_zero(
+    tmp_path: Path,
+) -> None:
+    coin = "Prospero's Coin"
+    base = _build_affixes_section(
+        "poe2",
+        {
+            "affixes": [
+                {
+                    "id": key,
+                    "pool": "coin",
+                    "type": "Prefix",
+                    "group": "Life",
+                    "weights": {coin: 1},
+                    "level": 0,
+                    "stats": ["(3-5)% increased maximum Life"],
+                }
+                for key in ("Unchanged", "Updated")
+            ]
+        },
+        pob_version=None,
+    )
+    entry = {
+        "pool": "coin",
+        "type": "Suffix",
+        "level": 0,
+        "weights": {coin: 2, "Ring": 9},
+        "statsEn": ["+(10-12)% to all Elemental Resistances"],
+    }
+    overlay = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "mods": {
+            "Updated": {**entry, "type": "Prefix", "statsEn": None},
+            "Added": {**entry, "affix": "- Coal Stoker", "affixKo": "- 석탄 때기"},
+            "Regular": {**entry, "pool": "item"},
+            "Desecrated": {**entry, "pool": "desecrated"},
+            "WrongCoin": {**entry, "weights": {"Ring": 1}},
+            "WrongItem": {**entry, "pool": "item", "weights": {coin: 1}},
+        },
+    }
+    hist = tmp_path / "poe2"
+    hist.mkdir()
+    (hist / "client_affixes_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(overlay).encode())
+    )
+    merged, _ = _apply_client_affixes_overlay(tmp_path, "poe2", base)
+    assert merged is not None
+    rows = {
+        tier["id"]: (fam["pool"], tier.get("weights", fam["weights"]), tier["level"])
+        for fam in merged["families"]
+        for tier in fam["tiers"]
+    }
+    assert rows == {
+        "Unchanged": ("coin", {coin: 1}, 0),
+        "Updated": ("coin", {coin: 2}, 0),
+        "Added": ("coin", {coin: 2}, 0),
+        "Regular": ("item", {"Ring": 9}, 1),
+        "Desecrated": ("desecrated", {"Ring": 9}, 1),
+    }
+
+
 def test_client_affixes_overlay_merges_real_weights_changes_and_auto_retires(
     tmp_path: Path,
 ) -> None:

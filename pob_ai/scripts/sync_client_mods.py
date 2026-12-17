@@ -41,6 +41,7 @@ BASE_FILES = (
     "boots",
     "bow",
     "claw",
+    "coin",
     "crossbow",
     "dagger",
     "flail",
@@ -67,6 +68,7 @@ MOD_FILES = {
     "jewel": "ModJewel.lua",
     "flask": "ModFlask.lua",
     "charm": "ModCharm.lua",
+    "coin": "ModAssassinCoin.lua",
 }
 OVERLAY_POLICY = {
     "basePobRevision": "54cf4ba6f1430d06678a56c94f56837f4b112da2",
@@ -113,6 +115,14 @@ def _pob_weights(keys, values) -> list[dict]:
 def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
     from lupa import LuaError, LuaRuntime
 
+    git = ["git", "-C", str(repo), "rev-parse"]
+    root, revision = subprocess.check_output(
+        [*git, "--show-toplevel", "HEAD"], text=True
+    ).splitlines()
+    if Path(root).resolve() != repo.resolve():
+        raise ValueError(f"Expected a PoB checkout root at {repo}")
+    # 기존 오버레이가 고정한 PoB 0.24에는 동전 베이스와 옵션 파일이 없다.
+    legacy = revision == OVERLAY_POLICY["basePobRevision"]
     lua = LuaRuntime(register_eval=False, register_builtins=False)
     read = lua.eval("function(s) return assert(load(s, 'PoB data', 't', {}))() end")
     hashes = {}
@@ -128,6 +138,8 @@ def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
 
     bases = {}
     for name in BASE_FILES:
+        if legacy and name == "coin":
+            continue
         table = lua.table()
         load_file(f"Bases/{name}.lua")(table)
         for key, row in table.items():
@@ -140,7 +152,7 @@ def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
                 continue
             if family == "Staff" and (row.subType == "Warstaff" or "warstaff" in tags):
                 family = "Quarterstaff"
-            if family == "TrapTool":
+            if family in ("TrapTool", "Trap"):
                 family = "Trap Tool"
             component = row.weapon if row.weapon is not None else row.armour
             bases[key] = {
@@ -155,6 +167,8 @@ def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
             }
     mods = {}
     for pool, filename in MOD_FILES.items():
+        if legacy and pool == "coin":
+            continue
         mods[pool] = {}
         for key, row in load_file(filename).items():
             if row.type not in ("Prefix", "Suffix"):
@@ -174,12 +188,6 @@ def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
             }
         if not mods[pool]:
             raise ValueError(f"Empty PoB affix catalogue: {filename}")
-    git = ["git", "-C", str(repo), "rev-parse"]
-    root, revision = subprocess.check_output(
-        [*git, "--show-toplevel", "HEAD"], text=True
-    ).splitlines()
-    if Path(root).resolve() != repo.resolve():
-        raise ValueError(f"Expected a PoB checkout root at {repo}")
     changes = subprocess.check_output(
         ["git", "-C", str(repo), "status", "--porcelain", "--", *hashes], text=True
     )
@@ -354,6 +362,7 @@ def overlay_mods(pack: dict, pob_mods: dict) -> dict:
             1: "item",
             11: "jewel",
             28: "desecrated",
+            40: "coin",
             2: "flask" if "Flask" in item_weights else "charm",
         }[mod["domain"]]
         previous = pob_mods.get(pool, {}).get(key) or baseline.get(key)
@@ -390,12 +399,46 @@ def overlay_mods(pack: dict, pob_mods: dict) -> dict:
     return result
 
 
+def _client_sources_digest(provenance: dict) -> str:
+    files = sorted((s["path"], s["sha256"]) for s in provenance["sources"])
+    return sha256(json_bytes(files)).hexdigest()
+
+
+def coin_names_pack(pack: dict) -> dict:
+    """동전 접미사의 영문 원본과 공식 한국어 이름만 연결한다."""
+    names = {}
+    untranslated = []
+    for key, mod in sorted(_by_id(pack["mods"]).items()):
+        if mod["domain"] != 40 or mod["type"] != "Suffix":
+            continue
+        en, ko = mod["name"], mod["nameKo"]
+        if not en or not re.search("[A-Za-z]", en):
+            raise ValueError(f"Missing English coin suffix: {key}")
+        # 한국어 테이블에 영문이 그대로 남은 항목은 번역으로 배포하지 않는다.
+        if ko == en:
+            untranslated.append(key)
+            continue
+        if not ko or not re.search("[가-힣]", ko):
+            raise ValueError(f"Invalid Korean coin suffix: {key}")
+        names[key] = {"affix": en, "affixKo": ko}
+    if not names:
+        raise ValueError("No translated coin suffixes found in the client")
+    return {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "provenance": {
+            "clientSourcesSha256": _client_sources_digest(pack["provenance"]),
+            "untranslatedIds": untranslated,
+        },
+        "mods": names,
+    }
+
+
 def write_release_overlay(
     path: Path, pack: dict, pob_mods: dict, pob_provenance: dict
 ) -> dict:
     provenance = pack["provenance"]
-    files = sorted((s["path"], s["sha256"]) for s in provenance["sources"])
-    digest = sha256(json_bytes(files)).hexdigest()
+    digest = _client_sources_digest(provenance)
     if digest != CLIENT_SOURCES_SHA256_1_0:
         raise ValueError(
             "Client source files differ from the recorded PoE 2 1.0 affix release"
@@ -476,6 +519,7 @@ def compare_catalogues(pack: dict, pob_bases: dict, pob_mods: dict) -> dict:
     sources = {
         "Flask": pob_mods.get("flask", {}),
         "Charm": pob_mods.get("charm", {}),
+        "Prospero's Coin": pob_mods.get("coin", {}),
         "Jewel": {**pob_mods.get("jewel", {}), **pob_mods.get("desecrated", {})},
     }
     equipment = {**pob_mods.get("item", {}), **pob_mods.get("desecrated", {})}
@@ -635,6 +679,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Publish the pinned PoE 2 1.0 affix overlay as .json.gz",
     )
+    parser.add_argument(
+        "--coin-names-out",
+        type=Path,
+        help="Write official Korean coin suffix names as .json.gz",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -645,13 +694,24 @@ def main(argv: list[str] | None = None) -> int:
             )
         destinations = [
             p
-            for p in (args.pack_out, args.report_out, args.overlay_out)
+            for p in (
+                args.pack_out,
+                args.report_out,
+                args.overlay_out,
+                args.coin_names_out,
+            )
             if p is not None
         ]
         if len({p.resolve() for p in destinations}) != len(destinations):
-            raise ValueError("Pack, report, and overlay outputs require distinct paths")
+            raise ValueError("Output files require distinct paths")
         if args.overlay_out and not args.overlay_out.name.endswith(".json.gz"):
             raise ValueError("--overlay-out requires a .json.gz path")
+        if args.coin_names_out and not args.coin_names_out.name.endswith(".json.gz"):
+            raise ValueError("--coin-names-out requires a .json.gz path")
+        if args.overlay_out and args.coin_names_out:
+            raise ValueError(
+                "The pinned 0.24 overlay excludes coins. Export coin names separately."
+            )
         runtime = ensure_extractor_runtime(args.runtime_dir)
         schema, _ = ensure_schema_file(
             runtime, schema_override=args.schema, max_age_hours=float("inf")
@@ -677,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
                     str(schema),
                     "--out",
                     str(output),
+                    *(["--pob-024-overlay"] if args.overlay_out else []),
                 ],
                 capture_output=True,
                 encoding="utf-8",
@@ -703,6 +764,13 @@ def main(argv: list[str] | None = None) -> int:
             report["overlayCounts"] = write_release_overlay(
                 args.overlay_out, pack, mods, provenance
             )
+        if args.coin_names_out:
+            names = coin_names_pack(pack)
+            write_json(args.coin_names_out, names)
+            report["coinNames"] = {
+                "translated": len(names["mods"]),
+                "untranslatedIds": names["provenance"]["untranslatedIds"],
+            }
         if args.pack_out:
             write_json(args.pack_out, pack)
         if args.report_out:
@@ -729,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.overlay_out:
             print(f"{args.overlay_out}: {json.dumps(report['overlayCounts'])}")
+        if args.coin_names_out:
+            print(f"{args.coin_names_out}: {json.dumps(report['coinNames'])}")
     return 0
 
 

@@ -824,18 +824,20 @@ local function allocate(spec, params, batching)
 					end
 					updated.weaponSets[node.id] = nil
 				else
-					-- 이미 할당된 공용/타세트 분기를 무기 세트 I·II로 전환할 때는 해당 노드에 의존하는 하위 분기 전체를 일괄 전환
+					-- 이미 할당된 공용/타세트 분기를 무기 세트 I·II로 전환할 때는 실제로 할당된 하위 의존 노드만 일괄 전환
 					local deps = (node.depends and #node.depends > 0) and node.depends or { node }
 					for _, dep in ipairs(deps) do
-						if click.weaponSetForbidden(dep) then
-							finishAllocMode()
-							support.fail("invalid_argument", "node " .. dep.id .. " (" .. tostring(dep.dn) .. ") cannot be allocated to a weapon set")
+						if dep.alloc then
+							if click.weaponSetForbidden(dep) then
+								finishAllocMode()
+								support.fail("invalid_argument", "node " .. dep.id .. " (" .. tostring(dep.dn) .. ") cannot be allocated to a weapon set")
+							end
+							if dep.allocMode and dep.allocMode ~= 0 and dep.allocMode ~= weaponSet then
+								finishAllocMode()
+								support.fail("invalid_tree", "cannot switch node " .. node.id .. " (" .. tostring(node.dn) .. ") to weapon set " .. weaponSet .. " because dependent node " .. dep.id .. " (" .. tostring(dep.dn) .. ") belongs to weapon set " .. dep.allocMode)
+							end
+							updated.weaponSets[dep.id] = weaponSet
 						end
-						if dep.allocMode and dep.allocMode ~= 0 and dep.allocMode ~= weaponSet then
-							finishAllocMode()
-							support.fail("invalid_tree", "cannot switch node " .. node.id .. " (" .. tostring(node.dn) .. ") to weapon set " .. weaponSet .. " because dependent node " .. dep.id .. " (" .. tostring(dep.dn) .. ") belongs to weapon set " .. dep.allocMode)
-						end
-						updated.weaponSets[dep.id] = weaponSet
 					end
 					updated.weaponSets[node.id] = weaponSet
 				end

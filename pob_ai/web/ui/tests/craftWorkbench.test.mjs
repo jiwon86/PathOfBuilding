@@ -18,6 +18,8 @@ import {
   resolveAllowedRarities,
   resolveInitialRarity,
 } from "../src/components/craftWorkbenchHelpers.ts";
+import { equipmentSlotLabel } from "../src/equipmentSlots.ts";
+import { parseItemClipboard } from "../src/overlay/itemClipboardParser.ts";
 
 test("buildDbAffixLookup: (game, pool, tier.id)로 조인해 PoE 2 플라스크·호신부 중복 ID 충돌을 차단한다", () => {
   const sampleDb = {
@@ -237,4 +239,62 @@ test("buildCraftSpec & omitCraftMod & rarity/range/iLvl 규칙: NORMAL/MAGIC 이
   assert.equal(clampItemLevel("0"), 1);
   assert.equal(clampItemLevel("abc", 84), 84);
   assert.equal(clampAffixRange(Number.NaN), 0.5);
+});
+
+test("프로스페로의 동전: coin 풀 매핑·마법 희귀도 제한·2줄 합치기 번역·슬롯 라벨·클립보드 파서", () => {
+  assert.equal(craftPoolForItemType("Prospero's Coin"), "coin");
+  assert.deepEqual(
+    resolveAllowedRarities({ name: "Prospero's Coin (#1)", type: "Prospero's Coin" }),
+    ["NORMAL", "MAGIC"],
+  );
+
+  // 한 문장이 2줄로 나뉜 동전 어픽스(- Penetrate)를 공백으로 합쳐 공식 한글 번역을 조회해야 한다.
+  const line1 = "Attacks using your Weapons have Added Physical Damage equal";
+  const line2 = "to (8-11)% of the Accuracy Rating on the Weapon";
+  const joinedEn = `${line1} ${line2}`;
+  const joinedKo = "무기로 사용하는 공격에 무기의 정확도의 (8-11)%에 해당하는 물리 피해 추가";
+  const groups = enrichAndGroupCraftAffixes(
+    [
+      {
+        id: "AssassinCoinPenetrate1",
+        type: "Suffix",
+        group: "AssassinCoinPenetrate",
+        level: 0,
+        family: "10191,10191.1",
+        lines: [line1, line2],
+      },
+    ],
+    new Map(),
+    (en) => (en === joinedEn ? joinedKo : en),
+    true,
+  );
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].tiers[0].displayLines, [joinedKo]);
+  assert.equal(groups[0].headline, joinedKo);
+
+  // 슬롯 라벨 한/영/일
+  assert.equal(equipmentSlotLabel("Prospero's Coin 1", "ko"), "프로스페로의 동전 1");
+  assert.equal(equipmentSlotLabel("Prospero's Coin 2", "en"), "Prospero's Coin 2");
+  assert.equal(equipmentSlotLabel("Prospero's Coin 1", "ja"), "プロスペロのコイン 1");
+
+  // 동전 클립보드(빈 접두어 이름 "" 고급 헤더 포함) 파싱
+  const parsed = parseItemClipboard(
+    [
+      "아이템 종류: 동전",
+      "아이템 희귀도: 마법",
+      "프로스페로의 동전 - 석탄 때기",
+      "--------",
+      "아이템 레벨: 80",
+      "--------",
+      '{ 접두어 속성 부여 "" (등급: 2) — 능력치 }',
+      "힘 +20(15-25)",
+      '{ 접미어 속성 부여 "- 석탄 때기" (등급: 1) — 원소, 저항 }',
+      "모든 원소 저항 +12(10-12)%",
+    ].join("\n"),
+  );
+  assert.equal(parsed.category, "coin");
+  assert.equal(parsed.rarity, "magic");
+  assert.equal(parsed.explicitMods.length, 2);
+  assert.equal(parsed.explicitMods[0].affixSide, "prefix");
+  assert.equal(parsed.explicitMods[1].affixSide, "suffix");
 });

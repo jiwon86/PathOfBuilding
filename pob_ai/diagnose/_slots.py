@@ -115,7 +115,13 @@ def slot_audit(
         ):
             continue
         if not item:
-            if name in empty or slot["kind"] in {"flask", "charm", "jewel", "abyssal"}:
+            if name in empty or slot["kind"] in {
+                "flask",
+                "charm",
+                "coin",
+                "jewel",
+                "abyssal",
+            }:
                 rows.append({"slot": name, "kind": slot["kind"], "status": "empty"})
             continue
         row = {

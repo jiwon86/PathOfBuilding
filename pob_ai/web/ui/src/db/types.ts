@@ -198,7 +198,7 @@ export interface DbSocketableDetail {
   datamined?: Record<string, unknown> | null;
 }
 
-export type DbAffixPool = "item" | "desecrated" | "jewel" | "flask" | "charm";
+export type DbAffixPool = "item" | "desecrated" | "jewel" | "flask" | "charm" | "coin";
 
 export interface DbAffixTier {
   id: string;

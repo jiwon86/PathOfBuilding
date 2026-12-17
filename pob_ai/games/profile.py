@@ -17,9 +17,10 @@ class GameProfile:
     game: GameId
     # 기본 장비 슬롯 (양 게임 공통 착용 부위)
     equipment_slots: tuple[str, ...]
-    # 플라스크 및 참(Charm) 슬롯
+    # 플라스크 및 참(Charm)·어쌔신 동전(Prospero's Coin) 슬롯
     flask_slots: tuple[str, ...]
     charm_slots: tuple[str, ...]
+    coin_slots: tuple[str, ...]
     # PoE1 3.30 위커맨 비세라 등 게임별 추가 특수 장비 슬롯
     extra_equipment_slots: tuple[str, ...]
     # 게임 메커니즘 지원 플래그
@@ -62,6 +63,7 @@ POE1_PROFILE = GameProfile(
     ),
     flask_slots=("Flask 1", "Flask 2", "Flask 3", "Flask 4", "Flask 5"),
     charm_slots=(),
+    coin_slots=(),
     extra_equipment_slots=("Head", "Body", "Arm", "Leg"),
     has_clusters=True,
     has_mageblood=True,
@@ -104,6 +106,7 @@ POE2_PROFILE = GameProfile(
     ),
     flask_slots=("Flask 1", "Flask 2"),
     charm_slots=("Charm 1", "Charm 2", "Charm 3"),
+    coin_slots=("Prospero's Coin 1", "Prospero's Coin 2"),
     extra_equipment_slots=(),
     has_clusters=False,
     has_mageblood=False,

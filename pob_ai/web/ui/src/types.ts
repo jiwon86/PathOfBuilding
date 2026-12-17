@@ -396,7 +396,7 @@ export interface ItemSummary {
 
 export interface SlotEntry {
   name: string;
-  kind: "equipment" | "flask" | "charm" | "jewel" | "abyssal";
+  kind: "equipment" | "flask" | "charm" | "coin" | "jewel" | "abyssal";
   active: boolean;
   allocated?: boolean;
   nodeId?: number;
@@ -800,6 +800,7 @@ export interface BuildState {
     equipmentSlots: string[];
     flaskSlots: string[];
     charmSlots: string[];
+    coinSlots?: string[];
     hasClusters: boolean;
     hasSpirit: boolean;
     hasRunes: boolean;

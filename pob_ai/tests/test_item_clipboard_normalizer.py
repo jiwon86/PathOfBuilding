@@ -1573,6 +1573,135 @@ def test_poe2_magic_flask_and_charm_charge_rolls(
 
 
 @_NEEDS_INDEX
+def test_poe2_coin_art_variants_share_a_base(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "아이템 종류: 동전\n희귀도: 일반\n프로스페로의 동전"
+    english = "Item Class: Coin\nRarity: Normal\nProspero's Coin"
+    assert normalizer.normalize("poe2", raw)["normalizedRaw"] == english
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and trade["baseTypeEn"] == "Prospero's Coin"
+    assert trade == normalizer.normalize_trade("poe2", english)
+    assert normalizer.normalize("poe1", raw)["status"] == "blocked"
+    wrong = raw.replace("종류: 동전", "종류: 반지")
+    assert normalizer.normalize("poe2", wrong)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+@pytest.mark.parametrize(
+    ("ko", "en"),
+    [
+        (
+            "최대 생명력 5% 증가\n모든 원소 저항 +11%",
+            "5% increased maximum Life\n+11% to all Elemental Resistances",
+        ),
+        (
+            '{ 접두어 속성 부여 "" (등급: 2) — 생명력 }\n최대 생명력 5(3-5)% 증가\n'
+            '{ 접미어 속성 부여 "- 석탄 때기" (등급: 1) — 원소, 저항 }\n모든 원소 저항 +11(10-12)%',
+            '{ Prefix Modifier "" (Tier: 2) — Life }\n5(3-5)% increased maximum Life\n'
+            '{ Suffix Modifier "- Coal Stoker" (Tier: 1) — Elemental, Resistance }\n'
+            "+11(10-12)% to all Elemental Resistances",
+        ),
+    ],
+    ids=["basic", "advanced"],
+)
+def test_poe2_magic_coin_rolls(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine, ko: str, en: str
+) -> None:
+    poe2_engine.set_class("Shadow", "Assassin")
+    poe2_engine.allocate(1053)  # 프로스페로의 칼날
+    cases = []
+    for raw in (
+        "아이템 종류: 동전\n희귀도: 마법\n프로스페로의 동전 - 석탄 때기\n--------\n"
+        + ko,
+        "Item Class: Coin\nRarity: Magic\nProspero's Coin - Coal Stoker\n--------\n"
+        + en,
+    ):
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and not trade["unresolvedLines"]
+        assert (
+            trade["itemClassEn"] == "Coin" and trade["baseTypeEn"] == "Prospero's Coin"
+        )
+        assert [line["english"] for line in trade["lines"]] == [
+            "5% increased maximum Life",
+            "+11% to all Elemental Resistances",
+        ]
+        cases.append(
+            {"item": {"slot": "Prospero's Coin 1", "raw": result["normalizedRaw"]}}
+        )
+    report = poe2_engine.what_if(cases, stats=("Life", "FireResist"))
+    before = report["base"]["stats"]
+    ko_stats, en_stats = (case["stats"] for case in report["results"])
+    assert ko_stats == en_stats and ko_stats["Life"] > before["Life"]
+    assert ko_stats["FireResist"] - before["FireResist"] == 11
+
+
+@_NEEDS_INDEX
+def test_poe2_coin_coal_stoker_alias_is_title_only(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    title = "아이템 종류: 동전\n희귀도: 마법\n프로스페로의 동전 - 석탄 화부\n--------\n"
+    raw = title + "모든 원소 저항 +11%"
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        "Prospero's Coin\n--------\n+11% to all Elemental Resistances"
+    )
+    header = '{ 접미어 속성 부여 "- 석탄 화부" }'
+    advanced = normalizer.normalize("poe2", title + header + "\n모든 원소 저항 +11%")
+    assert advanced["unresolvedLines"] == [header]
+
+
+@_NEEDS_INDEX
+def test_poe2_coin_affixes_require_matching_effects(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    title = "아이템 종류: 동전\n희귀도: 마법\n프로스페로의 동전 - 석탄 때기\n--------\n"
+    for header, effect in (
+        ('{ 접두어 속성 부여 "" (등급: 2) }', "모든 원소 저항 +11(10-12)%"),
+        ('{ 접미어 속성 부여 "- 석탄 때기" }', "최대 생명력 5(3-5)% 증가"),
+    ):
+        result = normalizer.normalize("poe2", title + header + "\n" + effect)
+        assert result["status"] == "blocked"
+        assert result["unresolvedLines"] == [effect]
+    wrong = title.replace("석탄 때기", "가마")
+    assert normalizer.normalize_trade("poe2", wrong) is None
+    assert (
+        normalizer.normalize("poe2", title + "사용 시 생명력 300 회복")["status"]
+        == "blocked"
+    )
+    assert (
+        normalizer.normalize("poe2", _ADVANCED.replace("혈액 과다의", ""))["status"]
+        == "blocked"
+    )
+
+
+@_NEEDS_INDEX
+@pytest.mark.parametrize("advanced", [False, True])
+def test_poe2_coin_multiline_suffix(
+    normalizer: ItemClipboardNormalizer, advanced: bool
+) -> None:
+    raw = """아이템 종류: 동전
+희귀도: 마법
+프로스페로의 동전 - 관통
+--------
+{ 접미어 속성 부여 "- 관통" }
+무기를 사용하여 공격 시 무기 정확도의 10(8-11)%와 동일한
+추가 물리 피해 획득"""
+    if not advanced:
+        raw = raw.replace('{ 접미어 속성 부여 "- 관통" }\n', "").replace("(8-11)", "")
+    assert normalizer.normalize("poe2", raw)["status"] == "ok"
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert [line["english"] for line in trade["lines"]] == [
+        "Attacks using your Weapons have Added Physical Damage equal\n"
+        "to 10% of the Accuracy Rating on the Weapon"
+    ]
+
+
+@_NEEDS_INDEX
 def test_poe2_magic_affixes_must_match_the_base(
     normalizer: ItemClipboardNormalizer,
 ) -> None:

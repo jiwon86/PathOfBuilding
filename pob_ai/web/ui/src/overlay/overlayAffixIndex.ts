@@ -232,6 +232,8 @@ function resolveWeightKeys(
       return ["Flail"];
     case "talisman":
       return ["Talisman"];
+    case "coin":
+      return ["Prospero's Coin"];
     case "trap":
       return ["Trap Tool"];
     case "claw":
