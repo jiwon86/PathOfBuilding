@@ -1,3 +1,5 @@
+> **Fork Scope (`pob_ai`):** This repository is the `pob_ai` fork (`pobagent.com`). For all work under `pob_ai/`, `.github/workflows/pob-ai-*`, or fork maintenance, follow [`pob_ai/AGENTS.md`](pob_ai/AGENTS.md) and the workspace/user rules. The upstream guidelines below apply **only** when preparing contributions to upstream `PathOfBuildingCommunity/PathOfBuilding`.
+
 # Contributing to Path of Building for Path of Exile
 
 ## Pull request authorship
