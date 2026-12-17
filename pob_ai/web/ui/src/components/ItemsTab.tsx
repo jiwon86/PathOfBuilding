@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ClipboardPaste, Copy, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
+import { Check, ClipboardPaste, Copy, Crosshair, Download, Hammer, Loader2, Monitor, Search, Shield, Swords, Trash2, X } from "lucide-react";
+import { DOWNLOAD_ROUTE_PATH, isWindowsDesktopBrowser } from "../desktopApp";
 import { equipmentSlotLabel } from "../equipmentSlots";
 import { api, formatApiError } from "../api";
 import { useGameI18n } from "../gameI18n";
@@ -2818,6 +2819,22 @@ export const ItemsTab: React.FC<Props> = ({
               >
                 {t("이 슬롯에 장착", "Equip to Slot")}
               </button>
+              {isWindowsDesktopBrowser() && (
+                <a href={DOWNLOAD_ROUTE_PATH} className="items-desktop-tip">
+                  <Monitor size={13} className="items-desktop-tip-icon" aria-hidden="true" />
+                  <span className="items-desktop-tip-text">
+                    {lang === "ko"
+                      ? "인게임에서 Ctrl+D 한 번으로 시세 검색 · 장착 DPS 바로 비교"
+                      : lang === "ja"
+                        ? "ゲーム内で Ctrl+D を押すだけで相場検索・装備DPS比較"
+                        : "Skip pasting — press Ctrl+D in-game for instant price check & DPS compare"}
+                  </span>
+                  <span className="items-desktop-tip-badge">
+                    <Download size={11} aria-hidden="true" />
+                    {lang === "ko" ? "Windows 앱" : lang === "ja" ? "Windowsアプリ" : "Windows App"}
+                  </span>
+                </a>
+              )}
             </div>
           )}
         </div>

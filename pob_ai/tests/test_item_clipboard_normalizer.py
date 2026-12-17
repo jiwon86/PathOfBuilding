@@ -796,6 +796,39 @@ def test_trade_base_requires_a_trusted_class_and_unambiguous_name(
 
 
 @_NEEDS_INDEX
+def test_trade_cut_gems_resolve_only_within_their_client_class(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    # 운영 trade-normalize 422(unsupported_class): 한국어 스킬·보조 젬 시세 검색이 모두 거절됐다.
+    tail = "\n--------\n레벨: 20\n퀄리티: +20%\n--------\n요구 사항: 레벨 90"
+    for raw, base, label in (
+        (f"아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n얼음 폭발{tail}", "Ice Nova", "Skill Gems"),
+        (f"아이템 종류: 보조 젬\n아이템 희귀도: 젬\n근접 전투 I{tail}", "Close Combat I", "Support Gems"),
+        ("Item Class: Skill Gems\nRarity: Gem\nIce Nova", "Ice Nova", "Skill Gems"),
+        ("Item Class: Support Gems\nRarity: Gem\nClose Combat I", "Close Combat I", "Support Gems"),
+    ):
+        item, failure = normalizer.normalize_trade_with_diagnostics("poe2", raw)
+        assert failure is None, failure
+        assert item is not None
+        assert (item["rarity"], item["itemClassEn"], item["baseTypeEn"]) == ("gem", label, base)
+        # 젬 설명 줄은 검색 옵션이 되지 않는다.
+        assert item["lines"] == [] and item["nameEn"] is None
+
+    for raw, reason in (
+        # 클래스와 젬 종류가 다르면 이름이 있어도 베이스로 인정하지 않는다.
+        ("아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n근접 전투 I", "base_unrecognized"),
+        ("아이템 종류: 보조 젬\n아이템 희귀도: 젬\n얼음 폭발", "base_unrecognized"),
+        ("아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n없는 젬", "base_unrecognized"),
+        ("아이템 종류: 스킬 젬\n아이템 희귀도: 일반\n얼음 폭발", "unsupported_rarity"),
+        # 한국어 이름 하나가 두 젬을 가리키면 고르지 않는다(Ice Fragments·Ice Shards, Pin·Pinned).
+        ("아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n얼음 파편", "base_ambiguous"),
+        ("아이템 종류: 보조 젬\n아이템 희귀도: 젬\n고정", "base_ambiguous"),
+    ):
+        item, failure = normalizer.normalize_trade_with_diagnostics("poe2", raw)
+        assert item is None and failure and failure["reason"] == reason, (raw, failure)
+
+
+@_NEEDS_INDEX
 def test_trade_advanced_ko_and_en_have_same_filters(
     normalizer: ItemClipboardNormalizer,
 ) -> None:

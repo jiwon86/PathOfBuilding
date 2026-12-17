@@ -53,6 +53,10 @@ _FEATURES = (
     "overlay_craft_upside",
     "overlay_session",
     "desktop_login",
+    "desktop_heartbeat",
+    "desktop_download",
+    "overlay_passive_guide",
+    "overlay_build_export",
 )
 _BOT_KINDS = ("pageview", "db_view", "db_fetch")
 _COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
@@ -306,6 +310,21 @@ def _desktop_app_overview(
     uv24h = int(row["uv24h"] or 0) if row else 0
     share_pct = round(100 * uv24h / total_uv24h, 1) if total_uv24h else 0.0
 
+    # 웹 설치 파일 요청은 앱 활동과 구분한다. UV는 다른 지표와 같은 일별 익명 방문자 기준이다.
+    downloads = db.execute(
+        """
+        SELECT COUNT(*) FILTER (WHERE occurred_at >= :today) AS downloadsToday,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago) AS downloads24h,
+               COUNT(*) AS downloads7d,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :day_ago) AS downloadUv24h,
+               COUNT(DISTINCT visitor) AS downloadUv7d
+        FROM events
+        WHERE feature = 'desktop_download' AND desktop = 0 AND error IS NULL
+          AND occurred_at BETWEEN :week_ago AND :now
+        """,
+        bounds,
+    ).fetchone()
+
     version_rows = db.execute(
         """
         SELECT COALESCE(desktop_version, 'unknown') AS version,
@@ -401,6 +420,7 @@ def _desktop_app_overview(
         "sharePct24h": share_pct,
         "overlayEvents24h": int(row["overlayEvents24h"] or 0) if row else 0,
         "mainWindowEvents24h": int(row["mainWindowEvents24h"] or 0) if row else 0,
+        **dict(downloads),
         "pairedDevicesTotal": 0,
         "pairedDevicesActive24h": 0,
         "pairedDevicesActive7d": 0,

@@ -1834,6 +1834,11 @@ export interface AdminDesktopAppOverview {
   pairedDevicesTotal: number;
   pairedDevicesActive24h: number;
   pairedDevicesActive7d: number;
+  downloadsToday?: number;
+  downloads24h?: number;
+  downloads7d?: number;
+  downloadUv24h?: number;
+  downloadUv7d?: number;
   versions: AdminDesktopAppVersionRow[];
   daily: AdminDesktopAppDailyPoint[];
   recent: AdminDesktopAppRecentRow[];

@@ -26,6 +26,49 @@ DAY = 86400
 MIDNIGHT = datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()
 
 
+def test_desktop_download_windows_are_separate_from_app_activity(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+    now = MIDNIGHT + 120
+    for stamp, peer in (
+        (now - 7 * DAY - 1, "expired"),
+        (now - 7 * DAY, "week"),
+        (now - DAY - 1, "older"),
+        (now - DAY, "returning"),
+        (MIDNIGHT - 1, "returning"),
+        (MIDNIGHT, "returning"),
+        (now - 1, "returning"),
+        (now, ""),
+        (now + 1, "future"),
+    ):
+        store.record(peer=peer, mobile=False, feature="desktop_download", now=stamp)
+    for stamp in (now - 5, now):
+        store.record(
+            peer="app",
+            mobile=False,
+            desktop=True,
+            feature="desktop_heartbeat",
+            now=stamp,
+        )
+
+    overview = store.overview(now)
+    app = overview["desktopApp"]
+    assert app["downloadsToday"] == 3
+    assert app["downloads24h"] == 5
+    assert app["downloads7d"] == 7
+    # 같은 방문자도 UTC 날짜가 바뀌면 다른 익명 키를 쓴다. 주소가 없어도 건수는 센다.
+    assert app["downloadUv24h"] == 2
+    assert app["downloadUv7d"] == 4
+    assert app["uv24h"] == app["uv7d"] == 1
+    assert app["events24h"] == app["events7d"] == 2
+    assert overview["summary"]["pv7d"] == 0
+    features = {row["name"]: row for row in overview["features"]}
+    assert features["desktop_download"]["count24h"] == app["downloads24h"]
+    assert features["desktop_download"]["count7d"] == app["downloads7d"]
+    assert features["desktop_heartbeat"]["count24h"] == 2
+
+
 def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> None:
     directory = tmp_path / "usage"
     store = AnalyticsStore(directory)
@@ -137,6 +180,10 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"name": "overlay_craft_upside", "count24h": 0, "count7d": 0},
         {"name": "overlay_session", "count24h": 0, "count7d": 0},
         {"name": "desktop_login", "count24h": 0, "count7d": 0},
+        {"name": "desktop_heartbeat", "count24h": 0, "count7d": 0},
+        {"name": "desktop_download", "count24h": 0, "count7d": 0},
+        {"name": "overlay_passive_guide", "count24h": 0, "count7d": 0},
+        {"name": "overlay_build_export", "count24h": 0, "count7d": 0},
     ]
 
 

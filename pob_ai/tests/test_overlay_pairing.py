@@ -475,6 +475,15 @@ def test_device_can_only_compare_its_selected_build(
     assert client.get(route + "/export").json()["xml"] == xml
 
 
+def _passive_actions(directory: Path) -> list[tuple[str, str]]:
+    recent = AnalyticsStore(directory).overview()["desktopApp"]["recent"]
+    return [
+        (event["action"], event["game"])
+        for event in recent
+        if event["action"] in {"overlay_passive_guide", "overlay_build_export"}
+    ]
+
+
 def test_passive_guide_requires_consent_and_follows_selected_build(
     client: TestClient, tmp_path: Path
 ) -> None:
@@ -506,7 +515,7 @@ def test_passive_guide_requires_consent_and_follows_selected_build(
         _PAIR + "/token", json={"deviceCode": pair["deviceCode"]}
     ).json()
     assert "overlay:passive" in grant["scope"].split()
-    auth = _bearer(grant)
+    auth = {**_bearer(grant), "User-Agent": "POB-AGENT-Desktop/0.3.1 (Overlay)"}
     for url in (guide, export):
         assert client.get(url, headers={**auth, **_ORIGIN}).status_code == 403
         assert (
@@ -537,8 +546,11 @@ def test_passive_guide_requires_consent_and_follows_selected_build(
         assert body["buildHandle"] == handles[name]
         assert body["totalAllocated"] == 0
         assert any(n["isStart"] for n in body["nodes"])
+    assert client.head(guide, headers=auth).status_code == 200
     assert client.post(_REVOKE, headers=auth).status_code == 200
     assert client.get(guide, headers=auth).status_code == 401
+    # 권한 거절, 잘못된 쿼리, 게임 불일치, HEAD는 사용 횟수에서 제외한다.
+    assert _passive_actions(tmp_path) == [("overlay_passive_guide", "poe1")] * 2
 
 
 def test_poe2_device_exports_only_the_selected_planner(
@@ -555,8 +567,13 @@ def test_poe2_device_exports_only_the_selected_planner(
     )
     assert res.status_code == 201, res.text
     sid = res.json()["sessionId"]
-    auth = _bearer(_pair(client, sid, passive=True))
-    result = client.get("/api/overlay/build-planner-export", headers=auth)
+    auth = {
+        **_bearer(_pair(client, sid, passive=True)),
+        "User-Agent": "POB-AGENT-Desktop/0.3.1 (Overlay)",
+    }
+    export = "/api/overlay/build-planner-export"
+    assert client.head(export, headers=auth).status_code == 200
+    result = client.get(export, headers=auth)
     assert result.status_code == 200, result.text
     assert sid not in result.text and result.headers["cache-control"] == "no-store"
     value = result.json()
@@ -567,6 +584,7 @@ def test_poe2_device_exports_only_the_selected_planner(
     assert value["warnings"] == [] and value["filename"].endswith(".build")
     web = client.get(f"/api/sessions/{sid}/export/build-planner").json()
     assert {**web, "game": "poe2"} == value
+    assert _passive_actions(tmp_path) == [("overlay_build_export", "poe2")]
 
 
 def test_device_management_and_revoke_are_scoped_to_account(

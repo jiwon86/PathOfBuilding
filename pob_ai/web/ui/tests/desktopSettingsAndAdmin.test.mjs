@@ -9,6 +9,7 @@ import {
   isDownloadPath,
   isRunningInDesktopApp,
   isSafeRelativeDownloadUrl,
+  isWindowsDesktopBrowser,
   parseDesktopAppVersion,
   resolveLocalizedReleaseNotes,
 } from "../src/desktopApp.ts";
@@ -441,4 +442,49 @@ test("JS 페이지뷰 비컨(pageMetrics): 허용 버킷 분류·관리자/자�
       delete globalThis.navigator;
     }
   }
+});
+
+test("isWindowsDesktopBrowser는 일반 Windows 웹 브라우저에서만 true를 반환한다(앱 내부·모바일·타 OS 제외)", () => {
+  assert.equal(
+    isWindowsDesktopBrowser(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    ),
+    true,
+  );
+  assert.equal(
+    isWindowsDesktopBrowser(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 POB-AGENT-Desktop/0.1.3 (MainWindow)",
+    ),
+    false,
+  );
+  assert.equal(
+    isWindowsDesktopBrowser(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0",
+    ),
+    false,
+  );
+  assert.equal(
+    isWindowsDesktopBrowser(
+      "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36",
+    ),
+    false,
+  );
+  assert.equal(isWindowsDesktopBrowser(""), false);
+});
+
+test("AdminDashboard는 데스크톱 다운로드 KPI와 신규 앱 기능 라벨을 포함하고, ItemsTab/WarAtlasPage는 Windows 전용 앱 안내를 노출한다", () => {
+  const adminSrc = fs.readFileSync(path.join(UI_ROOT, "src/components/AdminDashboard.tsx"), "utf8");
+  for (const key of ["desktop_heartbeat", "desktop_download", "overlay_passive_guide", "overlay_build_export"]) {
+    assert.ok(adminSrc.includes(key), `AdminDashboard should label ${key}`);
+  }
+  assert.match(adminSrc, /desktopApp\?\.downloads24h/);
+  assert.match(adminSrc, /desktopApp\?\.downloadUv24h/);
+
+  const itemsSrc = fs.readFileSync(path.join(UI_ROOT, "src/components/ItemsTab.tsx"), "utf8");
+  assert.match(itemsSrc, /isWindowsDesktopBrowser\(\)/);
+  assert.match(itemsSrc, /items-desktop-tip/);
+
+  const warSrc = fs.readFileSync(path.join(UI_ROOT, "src/war/WarAtlasPage.tsx"), "utf8");
+  assert.match(warSrc, /isWindowsDesktopBrowser\(\)/);
+  assert.match(warSrc, /war-desktop-cta/);
 });

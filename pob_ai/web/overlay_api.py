@@ -645,21 +645,23 @@ class OverlayApi:
         if limited := self.limits.check(request, "overlay_device"):
             return limited
         lang = self._parse_lang_query(request)
-        return _response(
-            await asyncio.to_thread(
-                self._read_passives, request, mode="export", lang=lang
-            )
+        result = await asyncio.to_thread(
+            self._read_passives, request, mode="export", lang=lang
         )
+        if request.method == "GET":
+            request.state.usage_event = ("overlay_build_export", result["game"])
+        return _response(result)
 
     async def passive_guide(self, request: Request) -> JSONResponse:
         if limited := self.limits.check(request, "overlay_device"):
             return limited
         lang = self._parse_lang_query(request)
-        return _response(
-            await asyncio.to_thread(
-                self._read_passives, request, mode="guide", lang=lang
-            )
+        result = await asyncio.to_thread(
+            self._read_passives, request, mode="guide", lang=lang
         )
+        if request.method == "GET":
+            request.state.usage_event = ("overlay_passive_guide", result["game"])
+        return _response(result)
 
     async def revoke(self, request: Request) -> JSONResponse:
         if limited := self.limits.check(request, "overlay_device"):

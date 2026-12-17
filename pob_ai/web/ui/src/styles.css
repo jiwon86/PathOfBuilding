@@ -3830,6 +3830,53 @@ table.cmp-table th {
   color: #b4ab9d;
 }
 
+.items-desktop-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(214, 182, 124, 0.24);
+  background: rgba(18, 17, 23, 0.78);
+  color: #cfc6b8;
+  font-size: 11.5px;
+  text-decoration: none;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.items-desktop-tip:hover {
+  border-color: rgba(235, 200, 128, 0.52);
+  background: rgba(30, 26, 20, 0.88);
+  color: #f3eadc;
+}
+
+.items-desktop-tip-icon {
+  color: #d6b67c;
+  flex-shrink: 0;
+}
+
+.items-desktop-tip-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.items-desktop-tip-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(214, 182, 124, 0.36);
+  background: rgba(214, 182, 124, 0.14);
+  color: #f4d898;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .index-footer {
   position: relative;
   z-index: 2;

@@ -30,6 +30,22 @@ export function isRunningInDesktopApp(userAgent?: string | null): boolean {
   return parseDesktopAppVersion(userAgent) !== null;
 }
 
+const WINDOWS_UA_RE = /\bWindows\b/i;
+const MOBILE_UA_RE = /\b(?:Android|iPhone|iPad|iPod|Mobile|IEMobile)\b/i;
+
+/** 설치 유도 배너 노출 대상인 일반 Windows 데스크톱 브라우저인지 판별한다(앱 내부·모바일·타 OS 제외). */
+export function isWindowsDesktopBrowser(userAgent?: string | null): boolean {
+  const ua =
+    typeof userAgent === "string"
+      ? userAgent
+      : typeof navigator !== "undefined"
+        ? navigator.userAgent
+        : "";
+  if (!ua || isRunningInDesktopApp(ua)) return false;
+  if (MOBILE_UA_RE.test(ua)) return false;
+  return WINDOWS_UA_RE.test(ua);
+}
+
 /** 서버가 반환한 다운로드 URL이 신뢰된 동일 출처 상대경로인지 방어적으로 검증한다. */
 export function isSafeRelativeDownloadUrl(url: string | null | undefined): url is string {
   return typeof url === "string" && SAFE_RELEASE_PATH_RE.test(url.trim());

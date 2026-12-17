@@ -589,6 +589,11 @@ class UsageMetrics:
                 is_desktop, desktop_surface, desktop_version = resolve_desktop_client(
                     request
                 )
+                # 같은 설치 파일을 받는 앱 자동 업데이트와 전송 중단은 웹 다운로드에서 제외한다.
+                if feature == "desktop_download" and (
+                    is_desktop or status != 200 or unhandled_exc is not None
+                ):
+                    feature = None
                 mobile = False if is_desktop else is_mobile_request(request)
                 if (
                     html_candidate

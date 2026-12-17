@@ -870,13 +870,30 @@ class _TradeClass:
         self.names: dict[str, set[_Item]] = defaultdict(set)
         self.prefixes = frozenset(group["prefixes"])
         self.suffixes = frozenset(group["suffixes"])
+        self.cut_gems = False
         for base in group["bases"]:
             name = data["items"].get(base) or data["gems"][base]
             item = _Item(base, base, label)
             self.names[base].add(item)
             self.names[name].add(item)
 
+    @classmethod
+    def from_gems(
+        cls, label: str, gems: Iterable[Mapping[str, Any]]
+    ) -> "_TradeClass":
+        """가공된 스킬·보조 젬. 그 클래스에 속한 젬의 영문·한국어 이름만 베이스로 인정한다."""
+        group = cls(label, {"bases": (), "prefixes": (), "suffixes": ()}, {})
+        group.cut_gems = True
+        for gem in gems:
+            item = _Item(gem["name"], gem["name"], label)
+            group.names[gem["name"]].add(item)
+            if gem.get("nameKo"):
+                group.names[gem["nameKo"]].add(item)
+        return group
+
     def accepts(self, rarity: str) -> bool:
+        if self.cut_gems:
+            return rarity == "Gem"
         if self.prefixes or self.suffixes:
             return rarity in ("Normal", "Magic", "Rare")
         return rarity in ("Normal", "Currency") or (
@@ -1028,6 +1045,15 @@ class _Catalog:
                 for row in index["socketables"]
                 if row.get("summaryLine")
             }
+            # 가공된 젬은 클라이언트 클래스(Skill Gems·Support Gems)로 나뉜다. PoB 젬 목록의
+            # 보조 여부가 그 구분과 같으므로 색인으로 두 클래스를 만들고, 한국어 클래스 이름은
+            # 클라이언트 ItemClasses 번역을 쓴다.
+            for label, support in (("Skill Gems", False), ("Support Gems", True)):
+                trade_class = _TradeClass.from_gems(
+                    label, (g for g in index["gems"] if g["support"] is support)
+                )
+                self.trade_classes[label] = trade_class
+                self.trade_classes[data["items"][label]] = trade_class
             # Client translations can precede native unique definitions. These
             # are display names only, never evidence for a base or effect.
             for en, ko in data["items"].items():

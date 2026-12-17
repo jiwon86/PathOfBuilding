@@ -10,6 +10,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from pob_ai.web import create_app
+from pob_ai.web.admin_analytics import AnalyticsStore
 from pob_ai.web.desktop_releases import (
     DESKTOP_BINARY_CACHE_CONTROL,
     DESKTOP_LATEST_CACHE_CONTROL,
@@ -163,6 +164,71 @@ def _write_release(folder: Path, url: str, *, platform: str = "windows-x86_64") 
         ),
         encoding="utf-8",
     )
+
+
+def test_only_successful_desktop_manifest_get_counts_as_heartbeat(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "desktop_releases"
+    folder.mkdir()
+    latest = "/desktop/latest.json"
+    native = {"User-Agent": "POB-AGENT-Desktop/0.1.0 (Overlay)"}
+    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+        assert client.get(latest, headers=native).status_code == 404
+        _write_release(folder, f"https://pobagent.com{_ARTIFACT_PATH}")
+        assert client.head(latest, headers=native).status_code == 200
+        for ua in ("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Googlebot/2.1"):
+            assert client.get(latest, headers={"User-Agent": ua}).status_code == 200
+        assert client.get(latest, headers=native).status_code == 200
+
+    overview = AnalyticsStore(tmp_path).overview()
+    counts = {row["name"]: row["count24h"] for row in overview["features"]}
+    assert counts["desktop_heartbeat"] == 1
+    desktop = overview["desktopApp"]
+    assert desktop["uv24h"] == desktop["events24h"] == 1
+    event = desktop["recent"][0]
+    assert event["action"] == "desktop_heartbeat" and event["game"] is None
+    assert (event["surface"], event["version"]) == ("overlay", "0.1.0")
+
+
+def test_installer_redirect_counts_one_web_download_and_no_app_users(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "desktop_releases"
+    folder.mkdir()
+    _write_release(folder, f"https://pobagent.com{_ARTIFACT_PATH}")
+    (folder / _INSTALLER).write_bytes(b"MZ-installer")
+    (folder / f"{_INSTALLER}.sig").write_bytes(b"signature")
+    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+        client.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        link = "/desktop/download"
+        assert client.get(link, follow_redirects=False).status_code == 302
+        assert client.head(_ARTIFACT_PATH).status_code == 200
+        assert client.get(f"{_ARTIFACT_PATH}.sig").status_code == 200
+        assert client.get("/desktop/releases/missing.exe").status_code == 404
+        for ua in ("Googlebot/2.1", "POB-AGENT-Desktop/0.1.0 (Overlay)"):
+            assert (
+                client.get(_ARTIFACT_PATH, headers={"User-Agent": ua}).status_code
+                == 200
+            )
+        # 재개 요청은 If-Range 불일치로 서버가 파일 전체를 보내도 다시 세지 않는다.
+        partial = {"Range": "bytes=0-1"}
+        assert client.get(_ARTIFACT_PATH, headers=partial).status_code == 206
+        resumed = client.get(_ARTIFACT_PATH, headers={**partial, "If-Range": '"stale"'})
+        assert resumed.status_code == 200
+        store = AnalyticsStore(tmp_path)
+        assert store.overview()["desktopApp"]["downloads24h"] == 0
+
+        binary = client.get(link, follow_redirects=True)
+        assert [response.status_code for response in binary.history] == [302]
+        assert binary.status_code == 200 and binary.content == b"MZ-installer"
+
+    overview = store.overview()
+    counts = {row["name"]: row["count24h"] for row in overview["features"]}
+    assert counts["desktop_download"] == 1
+    desktop = overview["desktopApp"]
+    assert desktop["downloads24h"] == desktop["downloadUv24h"] == 1
+    assert desktop["events24h"] == desktop["uv24h"] == 0
 
 
 def test_release_info_matches_the_download_and_refreshes_when_replaced(

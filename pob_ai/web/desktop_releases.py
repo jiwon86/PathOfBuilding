@@ -16,6 +16,8 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from .http_policy import resolve_desktop_client
+
 # 안전한 버전화 릴리즈 아티팩트 파일명만 허용한다(경로 이탈·임의 파일 노출 차단).
 _RELEASE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}\.(?:exe|sig|msi|zip)$")
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
@@ -227,6 +229,8 @@ def desktop_release_routes(store: DesktopReleaseStore) -> list[Route]:
             )
         if manifest is None:
             return unpublished(request)
+        if request.method == "GET" and resolve_desktop_client(request)[0]:
+            request.state.usage_event = ("desktop_heartbeat", None)
         return JSONResponse(
             manifest,
             headers={
@@ -277,6 +281,13 @@ def desktop_release_routes(store: DesktopReleaseStore) -> list[Route]:
         }
         if target.suffix.lower() in (".exe", ".msi", ".zip"):
             headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+        # 리디렉션은 세지 않는다. If-Range가 맞지 않아 200이 된 재개 요청도 제외한다.
+        if (
+            request.method == "GET"
+            and target.suffix.lower() == ".exe"
+            and "range" not in request.headers
+        ):
+            request.state.usage_event = ("desktop_download", None)
         return FileResponse(target, media_type=media_type, headers=headers)
 
     return [

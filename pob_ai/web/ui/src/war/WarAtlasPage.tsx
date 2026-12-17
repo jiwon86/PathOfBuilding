@@ -8,12 +8,14 @@ import {
   ChevronDown,
   ChevronUp,
   Crown,
+  Download,
   Flame,
   RefreshCw,
   Shield,
   Swords,
   X,
 } from "lucide-react";
+import { DOWNLOAD_ROUTE_PATH, isWindowsDesktopBrowser } from "../desktopApp";
 import { useI18n } from "../i18n";
 import { applyDocumentSeo } from "../seoMeta";
 import { WarAtlasCanvas } from "./WarAtlasCanvas";
@@ -145,6 +147,24 @@ export const WarAtlasPage: React.FC<WarAtlasPageProps> = () => {
   // 복사·알림 토스트
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  // Windows 웹 방문자용 오버레이 앱 안내 배지 닫기 상태 (모바일·앱 내부에서는 렌더링하지 않음)
+  const [desktopCtaDismissed, setDesktopCtaDismissed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    try {
+      return window.localStorage.getItem("pob_war_desktop_cta_dismissed_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const showWarDesktopCta = !desktopCtaDismissed && isWindowsDesktopBrowser();
+  const handleDismissDesktopCta = useCallback(() => {
+    setDesktopCtaDismissed(true);
+    try {
+      window.localStorage.setItem("pob_war_desktop_cta_dismissed_v1", "1");
+    } catch {
+      // 사생활 보호 모드 등 스토리지 제한 환경에서는 메모리 상태로만 닫는다.
+    }
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -700,6 +720,29 @@ export const WarAtlasPage: React.FC<WarAtlasPageProps> = () => {
                       <X size={11} aria-hidden="true" />
                     </button>
                   )}
+                </div>
+              )}
+
+              {showWarDesktopCta && !factionFilter && !highlightedAccount && (
+                <div className="war-desktop-cta">
+                  <a href={DOWNLOAD_ROUTE_PATH} className="war-desktop-cta-link">
+                    <Download size={11} aria-hidden="true" />
+                    <span>
+                      {lang === "ko"
+                        ? "인게임 Ctrl+D 시세·DPS 오버레이 · Windows 앱"
+                        : lang === "ja"
+                          ? "ゲーム内 Ctrl+D 相場・DPS オーバーレイ · Windowsアプリ"
+                          : "In-game Ctrl+D Price & DPS Overlay · Windows App"}
+                    </span>
+                  </a>
+                  <button
+                    type="button"
+                    className="war-desktop-cta-close"
+                    aria-label={lang === "ko" ? "앱 안내 닫기" : lang === "ja" ? "案内を閉じる" : "Dismiss app tip"}
+                    onClick={handleDismissDesktopCta}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
                 </div>
               )}
             </div>

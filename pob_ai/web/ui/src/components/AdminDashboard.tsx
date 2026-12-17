@@ -78,7 +78,11 @@ const FEATURE_LABELS: Record<string, string> = {
   overlay_price_check: "앱 오버레이 시세 검색",
   overlay_craft_upside: "앱 크래프팅 호가 비교",
   overlay_session: "앱 세션 동기화",
+  overlay_passive_guide: "앱 패시브 가이드 HUD",
+  overlay_build_export: "앱 빌드 플래너 적용 (.build)",
   desktop_login: "데스크톱 앱 로그인",
+  desktop_heartbeat: "앱 실행 · 업데이트 확인",
+  desktop_download: "설치 파일 다운로드 (.exe)",
 };
 
 const COUNTRY_ACTION_LABELS: Record<string, string> = {
@@ -96,7 +100,11 @@ const COUNTRY_ACTION_LABELS: Record<string, string> = {
   overlay_price_check: "앱 시세 검색",
   overlay_craft_upside: "앱 크래프팅 비교",
   overlay_session: "앱 세션 동기화",
+  overlay_passive_guide: "앱 패시브 가이드",
+  overlay_build_export: "앱 빌드 적용",
   desktop_login: "앱 로그인",
+  desktop_heartbeat: "앱 실행 확인",
+  desktop_download: "설치 파일 다운로드",
 };
 
 function formatClientKindBadge(
@@ -1553,7 +1561,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               </span>
             </div>
             <span className="admin-subpanel-note">
-              User-Agent (`POB-AGENT-Desktop`) 및 오버레이 API 기준 자동 판별
+              User-Agent (`POB-AGENT-Desktop`) · 업데이트 확인 · 오버레이 API 기준 자동 판별
             </span>
           </div>
 
@@ -1568,6 +1576,20 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               </strong>
               <small>
                 오늘 {fmtNum(desktopApp?.todayUv)}명 · 7일 {fmtNum(desktopApp?.uv7d)}명
+              </small>
+            </div>
+
+            <div className="admin-db-kpi">
+              <span>웹 설치 파일 다운로드 (.exe)</span>
+              <strong>
+                {fmtNum(desktopApp?.downloads24h)}{" "}
+                <small>
+                  건 (24h · {fmtNum(desktopApp?.downloadUv24h)}명)
+                </small>
+              </strong>
+              <small>
+                오늘 {fmtNum(desktopApp?.downloadsToday)}건 · 7일{" "}
+                {fmtNum(desktopApp?.downloads7d)}건 ({fmtNum(desktopApp?.downloadUv7d)}명)
               </small>
             </div>
 
