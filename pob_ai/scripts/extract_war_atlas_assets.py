@@ -32,7 +32,6 @@ GAME_DDS_SOURCES: dict[str, str] = {
     "worldmap_act2": "art/textures/interface/2d/2dart/uiimages/ingame/worldmap/act2/exileconworldmapact2.dds",
     "worldmap_act3": "art/textures/interface/2d/2dart/uiimages/ingame/worldmap/act3/exileconworldmapact3.dds",
     "atlas_blank": "art/2dart/atlas/atlasblank.dds",
-    "clouds_compass": "art/textures/interface/2d/2dart/uiimages/ingame/worldmap/act4/worldmapborder_clouds_compass.dds",
     "worldmap_vignette": "art/textures/interface/2d/2dart/uiimages/ingame/worldmap/worldmapvignette.dds",
     "compass_rose": "art/textures/interface/2d/2dart/uiimages/ingame/worldmap/act4/compassrose.dds",
     "corner_decor": "art/textures/interface/2d/2dart/uiimages/ingame/conquerors/battlescreencornerdecor.dds",
@@ -134,10 +133,10 @@ def _radial_mask(size: tuple[int, int], center: tuple[float, float], rx: float, 
 
 
 def _compose_war_terrain(imgs: dict[str, Image.Image]) -> Image.Image:
-    """PoE 2 공식 Act 1~4 세계 지도 + 양피지 지도 + 구름/나침반 테두리를 합성해 다크 판타지 워맵 배경을 만든다."""
+    """PoE 2 공식 Act 1~4 세계 지도 + 양피지 지도 + 비네트를 합성해 단일 나침반 다크 판타지 워맵 배경을 만든다."""
     size = (1920, 1080)
 
-    # 1) 기본 해역·대륙 뼈대: Act 4 다크 해역·섬·해류 지도(가독성이 가장 뛰어나고 나침반 구도가 안정적)
+    # 1) 기본 해역·대륙 뼈대: Act 4 다크 해역·섬·단일 하단 나침반 지도(가독성과 구도가 가장 안정적)
     base = imgs["worldmap_act4"].convert("RGBA").resize(size, Image.Resampling.LANCZOS)
 
     # 2) 서부·북부·동부 대륙 영역에 Act 1(에조미어 삼림) / Act 2(마라케스 사막) / Act 3(바알 정글) 지형을 은은하게 페더링
@@ -153,7 +152,7 @@ def _compose_war_terrain(imgs: dict[str, Image.Image]) -> Image.Image:
     canvas = Image.composite(act2, canvas, m_north)
     canvas = Image.composite(act3, canvas, m_east)
 
-    # 3) 공식 양피지 아틀라스 테이블(atlasblank)의 접힘선·고지도 질감을 18% 곱셈 블렌드로 입혀 통일감 강화
+    # 3) 공식 양피지 아틀라스 테이블(atlasblank)의 접힘선·고지도 질감을 곱셈 블렌드로 입혀 통일감 강화
     parchment = imgs["atlas_blank"].convert("RGB").resize(size, Image.Resampling.LANCZOS)
     parchment = ImageEnhance.Brightness(parchment).enhance(1.08)
     blended_rgb = ImageChops.multiply(canvas.convert("RGB"), parchment)
@@ -166,18 +165,8 @@ def _compose_war_terrain(imgs: dict[str, Image.Image]) -> Image.Image:
     rgb = ImageEnhance.Brightness(rgb).enhance(0.82)
     canvas = rgb.convert("RGBA")
 
-    # 5) 공식 구름·항해선·나침반 오버레이(worldmapborder_clouds_compass) 중 내부 지도 영역만 크롭해 깔끔하게 합성
-    #    (바깥 검은 목재 프레임은 제외하고 구름·항해선·하단 황동 나침반만 추출해 대륙 외곽에 배치)
-    cc = imgs["clouds_compass"].convert("RGBA")
-    cw, ch = cc.size
-    cc_inner = cc.crop((int(cw * 0.145), int(ch * 0.14), int(cw * 0.855), int(ch * 0.86)))
-    cc_inner = cc_inner.resize(size, Image.Resampling.LANCZOS)
-    r, g, b, a = cc_inner.split()
-    a = a.point(lambda v: int(v * 0.68))
-    cc_soft = Image.merge("RGBA", (r, g, b, a))
-    canvas.alpha_composite(cc_soft)
-
-    # 6) 공식 월드맵 비네트 적용해 가장자리를 깊고 안정감 있게 마감
+    # 5) 공식 월드맵 비네트 적용해 가장자리를 깊고 안정감 있게 마감
+    #    (Act 4 원판 자체가 단일 하단 나침반과 구름 테두리를 포함하므로 별도 clouds_compass 오버레이는 겹치지 않는다.)
     vignette = imgs["worldmap_vignette"].convert("RGBA").resize(size, Image.Resampling.LANCZOS)
     vr, vg, vb, va = vignette.split()
     va = va.point(lambda v: int(v * 0.72))
