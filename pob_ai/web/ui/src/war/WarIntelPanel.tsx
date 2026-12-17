@@ -2,7 +2,32 @@
 // 상태는 WarAtlasPage가 소유하고, 이 패널은 받은 값을 그리고 사용자의 선택을 콜백으로 올려 보낸다.
 
 import React, { useMemo, useState } from "react";
-import { Bell, BellRing, Castle, Crosshair, Crown, Flame, Link2, RotateCcw, Shield, Users } from "lucide-react";
+import {
+  Bell,
+  BellRing,
+  BookOpen,
+  Castle,
+  Compass,
+  Crosshair,
+  Crown,
+  Flag,
+  Flame,
+  Link2,
+  RotateCcw,
+  ScrollText,
+  Shield,
+  Users,
+} from "lucide-react";
+import crestConquerorsUrl from "../assets/war/crest-conquerors.webp";
+import iconBloodmoonUrl from "../assets/war/icon-bloodmoon.webp";
+import iconFactionCastlesUrl from "../assets/war/icon-faction-castles.webp";
+import iconShieldUrl from "../assets/war/icon-shield.webp";
+import logoConquerorsUrl from "../assets/war/logo-conquerors.webp";
+import portraitEzomyteUrl from "../assets/war/portrait-ezomyte.webp";
+import portraitKaruiUrl from "../assets/war/portrait-karui.webp";
+import portraitMarakethUrl from "../assets/war/portrait-maraketh.webp";
+import portraitNeutralUrl from "../assets/war/portrait-neutral.webp";
+import siegeBadgeUrl from "../assets/war/siege-badge.webp";
 import type { LocaleId } from "../locales/registry";
 import { buildWarUrl } from "./route";
 import type {
@@ -25,6 +50,7 @@ import {
   warText,
   type WarTextDict,
 } from "./warI18n";
+import { warRules, type WarRuleIcon } from "./warRulesData";
 
 export interface WarIntelPanelProps {
   lang: LocaleId;
@@ -48,6 +74,14 @@ export interface WarIntelPanelProps {
 }
 
 const FINDER_RESULT_LIMIT = 30;
+
+// 성채 상세 배너에 쓰는 세력별 공식 성채 초상화(게임 클라이언트에서 추출).
+const FACTION_PORTRAITS: Record<WarFaction, string> = {
+  Ezomyte: portraitEzomyteUrl,
+  Maraketh: portraitMarakethUrl,
+  Karui: portraitKaruiUrl,
+  Neutral: portraitNeutralUrl,
+};
 const ALL_FACTIONS: readonly WarFaction[] = ["Ezomyte", "Maraketh", "Karui", "Neutral"];
 
 // 한 줄 안에 선택 영역과 별도 버튼을 둘 때 쓰는 버튼 초기화(버튼 안에 버튼을 넣지 않기 위함).
@@ -85,7 +119,14 @@ function FactionBadge({ faction, lang }: { faction: WarFaction; lang: LocaleId }
 
 function StatusBadge({ castle, text }: { castle: WarCastle; text: WarTextDict }) {
   if (castle.isNeutral) return null;
-  if (castle.underAttack) return <span className="war-badge war-badge-siege">{text.underAttackShort}</span>;
+  if (castle.underAttack) {
+    return (
+      <span className="war-badge war-badge-siege">
+        <img className="war-badge-icon" src={siegeBadgeUrl} alt="" aria-hidden="true" width={12} height={12} />
+        {text.underAttackShort}
+      </span>
+    );
+  }
   if (castle.isFrontline) return <span className="war-badge war-badge-frontline">{text.frontline}</span>;
   return <span className="war-badge war-badge-interior">{text.interior}</span>;
 }
@@ -174,17 +215,29 @@ function CastleTab(props: WarIntelPanelProps & { text: WarTextDict }) {
   return (
     <>
       <section className={`war-card ${castle.underAttack ? "is-siege" : ""}`}>
-        <div className="war-card-head">
-          <h3 className="war-card-title">
-            <Castle size={14} aria-hidden="true" />
-            <span>{fillWarText(text.castleTitle, { index: castle.index })}</span>
-            <FactionBadge faction={castle.faction} lang={lang} />
-          </h3>
-          <StatusBadge castle={castle} text={text} />
-        </div>
-        <div className="war-list-row-sub">
-          <span>{text.lord}</span>
-          <strong>{castle.account ?? text.unclaimedCastle}</strong>
+        <div className={`war-castle-hero is-${factionClass(castle.faction)}`}>
+          <img
+            className="war-castle-hero-img"
+            src={FACTION_PORTRAITS[castle.faction]}
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+          />
+          <div className="war-castle-hero-shade" aria-hidden="true" />
+          <div className="war-castle-hero-content">
+            <div className="war-card-head">
+              <h3 className="war-card-title">
+                <Castle size={14} aria-hidden="true" />
+                <span>{fillWarText(text.castleTitle, { index: castle.index })}</span>
+                <FactionBadge faction={castle.faction} lang={lang} />
+              </h3>
+              <StatusBadge castle={castle} text={text} />
+            </div>
+            <div className="war-list-row-sub">
+              <span>{text.lord}</span>
+              <strong>{castle.account ?? text.unclaimedCastle}</strong>
+            </div>
+          </div>
         </div>
         <div className="war-intel-stats-grid">
           <div className="war-stat-box">
@@ -746,11 +799,106 @@ function FinderTab(props: WarIntelPanelProps & { text: WarTextDict }) {
   );
 }
 
+// 규칙 탭 공식 항목 아이콘(게임 클라이언트에서 추출한 그림).
+const RULE_ICONS: Record<WarRuleIcon, string> = {
+  factionCastles: iconFactionCastlesUrl,
+  shield: iconShieldUrl,
+  bloodmoon: iconBloodmoonUrl,
+  siege: siegeBadgeUrl,
+  crest: crestConquerorsUrl,
+};
+
+function RulesTab({ lang }: WarIntelPanelProps & { text: WarTextDict }) {
+  const rules = useMemo(() => warRules(lang), [lang]);
+  return (
+    <>
+      <section className="war-card war-rules-hero">
+        <img className="war-rules-logo" src={logoConquerorsUrl} alt={rules.logoAlt} decoding="async" />
+        <p className="war-rules-tagline">{rules.tagline}</p>
+        <span className="war-rules-source-pill">{rules.sourcePill}</span>
+      </section>
+
+      <section className="war-card">
+        <div className="war-card-head">
+          <h3 className="war-card-title">
+            <ScrollText size={14} aria-hidden="true" />
+            <span>{rules.mechanicsTitle}</span>
+          </h3>
+          <span className="war-rules-tag is-official">{rules.officialTag}</span>
+        </div>
+        <div className="war-rules-list">
+          {rules.mechanics.map((rule) => (
+            <article key={rule.id} className="war-rules-item">
+              <span className="war-rules-item-icon">
+                <img src={RULE_ICONS[rule.icon]} alt="" aria-hidden="true" decoding="async" />
+              </span>
+              <div className="war-rules-item-body">
+                <h4 className="war-rules-item-title">{rule.title}</h4>
+                <p className="war-rules-item-desc">{rule.desc}</p>
+                <span className="war-rules-item-note">{rule.note}</span>
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="war-card">
+        <div className="war-card-head">
+          <h3 className="war-card-title">
+            <Flag size={14} aria-hidden="true" />
+            <span>{rules.factionsTitle}</span>
+          </h3>
+          <span className="war-rules-tag is-official">{rules.officialTag}</span>
+        </div>
+        <div className="war-rules-factions">
+          {rules.factions.map((entry) => (
+            <article key={entry.faction} className={`war-rules-faction-card is-${factionClass(entry.faction)}`}>
+              <img
+                className="war-rules-faction-thumb"
+                src={FACTION_PORTRAITS[entry.faction]}
+                alt=""
+                aria-hidden="true"
+                decoding="async"
+              />
+              <div className="war-rules-faction-info">
+                <div className="war-rules-faction-head">
+                  <FactionBadge faction={entry.faction} lang={lang} />
+                  <span className="war-rules-stronghold">{entry.stronghold}</span>
+                </div>
+                <p className="war-rules-faction-desc">{entry.desc}</p>
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="war-card">
+        <div className="war-card-head">
+          <h3 className="war-card-title">
+            <Compass size={14} aria-hidden="true" />
+            <span>{rules.tipsTitle}</span>
+          </h3>
+          <span className="war-rules-tag is-guide">{rules.guideTag}</span>
+        </div>
+        <div className="war-rules-tips">
+          {rules.tips.map((tip) => (
+            <div key={tip.id} className="war-rules-tip-row">
+              <strong className="war-rules-tip-title">{tip.title}</strong>
+              <p className="war-rules-tip-desc">{tip.desc}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+    </>
+  );
+}
+
 const TABS: readonly { id: WarIntelTab; icon: typeof Castle; label: (text: WarTextDict) => string }[] = [
   { id: "castle", icon: Castle, label: (text) => text.tabCastle },
   { id: "rankings", icon: Crown, label: (text) => text.tabRankings },
   { id: "feed", icon: Flame, label: (text) => text.tabFeed },
   { id: "finder", icon: Crosshair, label: (text) => text.tabFinder },
+  { id: "rules", icon: BookOpen, label: (text) => text.tabRules },
 ];
 
 export const WarIntelPanel: React.FC<WarIntelPanelProps> = (props) => {
@@ -787,8 +935,10 @@ export const WarIntelPanel: React.FC<WarIntelPanelProps> = (props) => {
           <RankingsTab {...props} text={text} />
         ) : activeTab === "feed" ? (
           <FeedTab {...props} text={text} />
-        ) : (
+        ) : activeTab === "finder" ? (
           <FinderTab {...props} text={text} />
+        ) : (
+          <RulesTab {...props} text={text} />
         )}
       </div>
     </section>

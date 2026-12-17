@@ -1,5 +1,5 @@
 // PoE 2: Conquerors of Wraeclast 실시간 정복전 아틀라스 워룸 페이지(/war)
-// - 상단 전황 지휘 바(3세력 영토 바·KPI 칩·LIVE 갱신 카운트다운) + 중앙 2D Canvas + 우측 4탭 전술 패널 + 하단 타임라인
+// - 상단 전황 지휘 바(3세력 영토 바·KPI 칩·LIVE 갱신 카운트다운) + 중앙 2D Canvas + 우측 5탭 전술 패널 + 하단 타임라인
 // - 실시간(45초 ETag 폴링) / 기록 타임랩스(24h·7d) / 점령 연대기(Day-0 즉시 재생) 3모드와 딥링크 URL 동기화를 총괄한다.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -51,6 +51,7 @@ import {
   warFactionLabel,
   warText,
 } from "./warI18n";
+import crestConquerorsUrl from "../assets/war/crest-conquerors.webp";
 import "./war.css";
 
 export interface WarAtlasPageProps {
@@ -546,7 +547,7 @@ export const WarAtlasPage: React.FC<WarAtlasPageProps> = () => {
         <div className="war-topbar-row">
           <div className="war-title-group">
             <span className="war-title-crest" aria-hidden="true">
-              <Swords size={16} />
+              <img src={crestConquerorsUrl} alt="" className="war-title-crest-img" />
             </span>
             <div className="war-title-text">
               <h1 className="war-title-heading">
@@ -788,7 +789,7 @@ export const WarAtlasPage: React.FC<WarAtlasPageProps> = () => {
             )}
           </div>
 
-          {/* 우측 4탭 전술 패널(모바일에서는 하단 확장 시트) */}
+          {/* 우측 5탭 전술 패널(모바일에서는 하단 확장 시트) */}
           <aside className={`war-sidebar ${mobileSheetOpen ? "is-mobile-open" : ""}`}>
             <button
               type="button"

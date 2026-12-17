@@ -1,7 +1,8 @@
 // 전역 공용 사이트 헤더 — 홈(/) · 빌드 가이드(/guides) · DB(/db/*) · 정복전(/war) 간 전환 시 언마운트 없이 동일 골조·좌표를 유지한다.
 
 import React, { useEffect, useState } from "react";
-import { Download, Menu, Swords, X } from "lucide-react";
+import { Download, Menu, X } from "lucide-react";
+import crestConquerorsUrl from "../assets/war/crest-conquerors.webp";
 import { BRAND_NAME } from "../brand";
 import { dbPath } from "../db/route";
 import { DOWNLOAD_ROUTE_PATH, isRunningInDesktopApp } from "../desktopApp";
@@ -124,11 +125,22 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               className={`site-nav-item is-war ${activeSection === "war" ? "is-active" : ""}`}
               aria-current={activeSection === "war" ? "page" : undefined}
               title={tKey("nav.war.title", "PoE 2 Conquerors of Wraeclast Live War Map")}
-              // 주 메뉴 공통 규격(13px/600)은 그대로 두고 아이콘과 라벨 간격만 맞춘다.
-              style={{ gap: 5 }}
               onClick={(e) => handleLinkClick(WAR_ROUTE_PATH, e)}
             >
-              <Swords size={13} aria-hidden="true" />
+              <span className="site-nav-war-embers" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span className="site-nav-war-emblem" aria-hidden="true">
+                <img
+                  src={crestConquerorsUrl}
+                  alt=""
+                  width={21}
+                  height={21}
+                  className="site-nav-war-icon"
+                />
+              </span>
               <span>{tKey("nav.war", "War Map")}</span>
             </a>
           </nav>

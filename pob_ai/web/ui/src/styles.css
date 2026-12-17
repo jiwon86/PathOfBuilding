@@ -14816,6 +14816,243 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   animation: db-gleam-sweep 3.8s ease-in-out infinite;
 }
 
+/* 글로벌 헤더 정복전 탭: 좌측 주 메뉴(POB · 빌드 가이드 · DB)와 높이·폰트 크기(13px/600) 동기화 + 실시간 전투(공성) 이펙트 */
+.site-primary-nav .site-nav-item.is-war,
+.site-nav-item.is-war {
+  gap: 6px;
+  height: 100%;
+  padding: 0 18px 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  color: #f0cfa0;
+  overflow: visible;
+  isolation: isolate;
+  text-shadow: 0 0 10px rgba(239, 68, 68, 0.28);
+}
+
+.site-nav-item.is-war:hover,
+.site-nav-item.is-war.is-active {
+  color: #fff1d4;
+  text-shadow:
+    0 0 10px rgba(245, 158, 11, 0.45),
+    0 0 18px rgba(239, 68, 68, 0.35);
+}
+
+/* 전장 열기·공성 맥박 오라 (좌우로 여유 있게 확장 후 0%까지 자연 감쇠해 사각 절단 제거) */
+.site-nav-item.is-war::before {
+  content: "";
+  position: absolute;
+  inset: 0 -14px;
+  background: radial-gradient(
+    ellipse 52% 68% at 48% 58%,
+    rgba(239, 68, 68, 0.24) 0%,
+    rgba(245, 158, 11, 0.12) 40%,
+    transparent 70%
+  );
+  pointer-events: none;
+  z-index: -1;
+  animation: war-nav-siege-aura 2.8s ease-in-out infinite;
+}
+
+.site-nav-item.is-war:hover::before,
+.site-nav-item.is-war.is-active::before {
+  background: radial-gradient(
+    ellipse 55% 70% at 48% 56%,
+    rgba(239, 68, 68, 0.32) 0%,
+    rgba(245, 158, 11, 0.17) 42%,
+    transparent 70%
+  );
+}
+
+/* 정복전 활성 하단 바: 전선 화염 그라데이션 (우측 여유 패딩에 맞춰 정렬) */
+.site-nav-item.is-war.is-active::after {
+  left: 14px;
+  right: 18px;
+  background: linear-gradient(90deg, #dc2626 0%, #f59e0b 45%, #fde68a 65%, #ef4444 100%);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.72), 0 0 14px rgba(245, 158, 11, 0.45);
+}
+
+.site-nav-item.is-war > span:not(.site-nav-war-embers) {
+  position: relative;
+  z-index: 1;
+}
+
+/* 공식 크레스트 컨테이너: 좌측 브랜드 엠블럼(19px)에 맞춘 21px 크기 + 검 충돌 반동·섬광 */
+.site-primary-nav .site-nav-item.is-war > .site-nav-war-emblem,
+.site-nav-war-emblem {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  flex-shrink: 0;
+  transform: translateY(0.5px);
+}
+
+/* 대각선 검격 충돌 섬광(4각 별 아님 · 얇은 칼날 반사선) */
+.site-nav-war-emblem::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 24px;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 214, 153, 0.85) 30%,
+    #fff7e0 50%,
+    rgba(248, 113, 113, 0.85) 72%,
+    transparent 100%
+  );
+  box-shadow: 0 0 8px rgba(251, 146, 60, 0.95);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, -50%) rotate(-36deg) scaleX(0.2);
+  animation: war-nav-blade-clash 2.8s ease-out infinite;
+}
+
+.site-nav-war-icon {
+  width: 21px;
+  height: 21px;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85)) drop-shadow(0 0 5px rgba(245, 158, 11, 0.35));
+  animation: war-nav-emblem-clash 2.8s ease-in-out infinite;
+}
+
+/* 전장에서 피어오르는 원형 불씨 3개 */
+.site-primary-nav .site-nav-item.is-war > .site-nav-war-embers,
+.site-nav-war-embers {
+  position: absolute;
+  inset: 0;
+  display: block;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+}
+
+.site-nav-war-embers > i {
+  position: absolute;
+  bottom: 5px;
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 50%;
+  background: #fde68a;
+  box-shadow: 0 0 6px 1px rgba(239, 68, 68, 0.9);
+  opacity: 0;
+  animation: war-nav-ember-rise 2.4s ease-out infinite;
+}
+
+.site-nav-war-embers > i:nth-child(1) {
+  left: 18px;
+  animation-delay: 0s;
+  animation-duration: 2.3s;
+}
+
+.site-nav-war-embers > i:nth-child(2) {
+  left: 32px;
+  background: #fb923c;
+  animation-delay: 0.85s;
+  animation-duration: 2.6s;
+}
+
+.site-nav-war-embers > i:nth-child(3) {
+  right: 16px;
+  width: 2px;
+  height: 2px;
+  background: #fca5a5;
+  animation-delay: 1.65s;
+  animation-duration: 2.1s;
+}
+
+@keyframes war-nav-siege-aura {
+  0%, 100% {
+    opacity: 0.62;
+    transform: scale(0.96);
+  }
+  42% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+  58% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+}
+
+@keyframes war-nav-emblem-clash {
+  0%, 34%, 56%, 100% {
+    transform: scale(1) rotate(0deg);
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85)) drop-shadow(0 0 5px rgba(245, 158, 11, 0.32));
+  }
+  40% {
+    transform: scale(1.13) rotate(-4deg);
+    filter: drop-shadow(0 0 8px rgba(248, 113, 113, 0.95)) drop-shadow(0 0 12px rgba(251, 191, 36, 0.7));
+  }
+  45% {
+    transform: scale(1.06) rotate(3deg);
+    filter: drop-shadow(0 0 6px rgba(251, 146, 60, 0.85));
+  }
+  50% {
+    transform: scale(1.02) rotate(-1deg);
+  }
+}
+
+@keyframes war-nav-blade-clash {
+  0%, 36% {
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(-36deg) scaleX(0.2);
+  }
+  40% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) rotate(-36deg) scaleX(1.18);
+  }
+  48% {
+    opacity: 0.45;
+    transform: translate(-50%, -50%) rotate(-36deg) scaleX(1.45);
+  }
+  55%, 100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(-36deg) scaleX(1.6);
+  }
+}
+
+@keyframes war-nav-ember-rise {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.7);
+  }
+  18% {
+    opacity: 0.95;
+    transform: translate(2px, -6px) scale(1);
+  }
+  65% {
+    opacity: 0.65;
+    transform: translate(-3px, -19px) scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(4px, -30px) scale(0.35);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-nav-item.is-war::before,
+  .site-nav-war-emblem::after,
+  .site-nav-war-icon,
+  .site-nav-war-embers > i {
+    animation: none;
+  }
+  .site-nav-war-embers > i {
+    opacity: 0;
+  }
+}
+
 .site-nav-item.is-active::after {
   content: "";
   position: absolute;

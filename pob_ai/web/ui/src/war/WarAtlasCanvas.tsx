@@ -8,6 +8,7 @@ import {
   Eye,
   Flame,
   Layers,
+  Map as MapIcon,
   Maximize2,
   Minus,
   Plus,
@@ -17,6 +18,43 @@ import {
 import type { LocaleId } from "../locales/registry";
 import type { WarCastle, WarFaction, WarWatchlist } from "./types";
 import { warFactionLabel, warText } from "./warI18n";
+// PoE 2 공식 클라이언트에서 추출한 인게임 정복전 지도·성채·왕관·공성 스프라이트
+import terrainMapUrl from "../assets/war/war-atlas-terrain.webp";
+import compassRoseUrl from "../assets/war/compass-rose.webp";
+import cornerDecorUrl from "../assets/war/corner-decor.webp";
+import nodeFrameNormalUrl from "../assets/war/node-frame-normal.webp";
+import nodeFrameCitadelUrl from "../assets/war/node-frame-citadel.webp";
+import nodeShieldBgUrl from "../assets/war/node-shield-bg.webp";
+import crownEzomyteUrl from "../assets/war/crown-ezomyte.webp";
+import crownMarakethUrl from "../assets/war/crown-maraketh.webp";
+import crownKaruiUrl from "../assets/war/crown-karui.webp";
+import castleEmblemUrl from "../assets/war/castle-emblem.webp";
+import siegeBadgeUrl from "../assets/war/siege-badge.webp";
+
+type WarSpriteKey =
+  | "terrain"
+  | "compass"
+  | "frameNormal"
+  | "frameCitadel"
+  | "shieldBg"
+  | "crownEzomyte"
+  | "crownMaraketh"
+  | "crownKarui"
+  | "castleEmblem"
+  | "siegeBadge";
+
+const WAR_SPRITE_URLS: Record<WarSpriteKey, string> = {
+  terrain: terrainMapUrl,
+  compass: compassRoseUrl,
+  frameNormal: nodeFrameNormalUrl,
+  frameCitadel: nodeFrameCitadelUrl,
+  shieldBg: nodeShieldBgUrl,
+  crownEzomyte: crownEzomyteUrl,
+  crownMaraketh: crownMarakethUrl,
+  crownKarui: crownKaruiUrl,
+  castleEmblem: castleEmblemUrl,
+  siegeBadge: siegeBadgeUrl,
+};
 
 export interface WarAtlasCanvasProps {
   lang: LocaleId;
@@ -144,10 +182,33 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
   const [dragging, setDragging] = useState(false);
   const [hovered, setHovered] = useState<HoverState | null>(null);
 
-  // 시각 레이어 토글
+  // 시각 레이어 토글 (인게임 지형 배경·세력 영역·전선·라벨)
+  const [showTerrain, setShowTerrain] = useState(true);
   const [showTerritory, setShowTerritory] = useState(true);
   const [showFrontlines, setShowFrontlines] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
+
+  // 공식 PoE 2 인게임 스프라이트 사전 로드 (디코드 완료 즉시 캔버스 재렌더)
+  const spritesRef = useRef<Partial<Record<WarSpriteKey, HTMLImageElement>>>({});
+  const [spriteEpoch, setSpriteEpoch] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    for (const [key, url] of Object.entries(WAR_SPRITE_URLS) as Array<[WarSpriteKey, string]>) {
+      if (spritesRef.current[key]) continue;
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        if (!alive) return;
+        spritesRef.current[key] = img;
+        setSpriteEpoch((n) => n + 1);
+      };
+      img.src = url;
+    }
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const watchCastleSet = useMemo(() => new Set(watchlist.castles), [watchlist.castles]);
   const watchAccountSet = useMemo(
@@ -446,13 +507,59 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
       const ppu = basePixelsPerUnit * cam.scale;
       const scaleFactor = Math.min(1.42, Math.max(0.76, Math.sqrt(cam.scale)));
 
-      // 1단계: 다크 판타지 카르토그래피 배경 + 아스트롤라베 격자
+      // 1단계: PoE 2 인게임 다크 판타지 워맵 지형 배경(월드 좌표 연동) + 카르토그래피 격자
       const bgGrad = ctx.createRadialGradient(W * 0.48, H * 0.46, 30, W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
-      bgGrad.addColorStop(0, "#151c2b");
-      bgGrad.addColorStop(0.55, "#0b0f18");
-      bgGrad.addColorStop(1, "#06080d");
+      bgGrad.addColorStop(0, "#14120f");
+      bgGrad.addColorStop(0.58, "#0b0b0e");
+      bgGrad.addColorStop(1, "#050609");
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, W, H);
+
+      const sprites = spritesRef.current;
+
+      // 공식 추출 Wraeclast 지형 지도(war-atlas-terrain.webp)를 성채 대륙 영역에 맞춰 월드 공간에 투영
+      if (showTerrain && sprites.terrain) {
+        const aspect = sprites.terrain.naturalWidth / Math.max(1, sprites.terrain.naturalHeight);
+        let mapSpanX = worldBox.spanX * 1.46;
+        let mapSpanY = worldBox.spanY * 1.72;
+        if (mapSpanX / mapSpanY < aspect) {
+          mapSpanX = mapSpanY * aspect;
+        } else {
+          mapSpanY = mapSpanX / aspect;
+        }
+        const tl = worldToScreen(worldBox.centerX - mapSpanX / 2, worldBox.centerY + mapSpanY / 2, cam);
+        const br = worldToScreen(worldBox.centerX + mapSpanX / 2, worldBox.centerY - mapSpanY / 2, cam);
+        const drawW = br.x - tl.x;
+        const drawH = br.y - tl.y;
+
+        ctx.save();
+        ctx.globalAlpha = 0.92;
+        ctx.drawImage(sprites.terrain, tl.x, tl.y, drawW, drawH);
+
+        // 지도 외곽선을 어두운 원목 테이블 톤으로 자연스럽게 페더링(최대 축소 시에도 이음새 없음)
+        const edgeGrad = ctx.createRadialGradient(
+          tl.x + drawW * 0.5,
+          tl.y + drawH * 0.5,
+          Math.min(drawW, drawH) * 0.34,
+          tl.x + drawW * 0.5,
+          tl.y + drawH * 0.5,
+          Math.max(drawW, drawH) * 0.56,
+        );
+        edgeGrad.addColorStop(0, "rgba(7, 8, 11, 0)");
+        edgeGrad.addColorStop(0.75, "rgba(7, 8, 11, 0.32)");
+        edgeGrad.addColorStop(1, "rgba(6, 7, 10, 0.94)");
+        ctx.fillStyle = edgeGrad;
+        ctx.fillRect(tl.x - 4, tl.y - 4, drawW + 8, drawH + 8);
+
+        // 공식 황동 나침반(compass-rose.webp)을 대륙 북동 해역에 은은한 각인처럼 배치
+        if (sprites.compass) {
+          const compassPt = worldToScreen(worldBox.centerX + worldBox.spanX * 0.44, worldBox.centerY - worldBox.spanY * 0.36, cam);
+          const cSize = Math.max(68, Math.min(220, 6.2 * ppu));
+          ctx.globalAlpha = 0.24;
+          ctx.drawImage(sprites.compass, compassPt.x - cSize / 2, compassPt.y - cSize / 2, cSize, cSize);
+        }
+        ctx.restore();
+      }
 
       // 대륙 중심 기준 카르토그래피 격자선
       const gridStep = cam.scale >= 2.2 ? 2 : 5;
@@ -730,27 +837,33 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
           }
         }
 
-        // 5c. 대요새(commanders >= 400) 이중 방패 링 & 후광
+        // 5c. 대요새(commanders >= 400) 후광 + 공식 방패 문장 배경
         if (!c.isNeutral && c.commanders >= 400) {
           ctx.save();
-          const aura = ctx.createRadialGradient(pos.x, pos.y, pos.r * 0.4, pos.x, pos.y, pos.r * 2.15);
+          const aura = ctx.createRadialGradient(pos.x, pos.y, pos.r * 0.4, pos.x, pos.y, pos.r * 2.45);
           aura.addColorStop(0, pal.glow);
           aura.addColorStop(1, "rgba(0,0,0,0)");
           ctx.fillStyle = aura;
           ctx.beginPath();
-          ctx.arc(pos.x, pos.y, pos.r * 2.15, 0, Math.PI * 2);
+          ctx.arc(pos.x, pos.y, pos.r * 2.45, 0, Math.PI * 2);
           ctx.fill();
 
-          ctx.strokeStyle = "rgba(223, 190, 120, 0.55)";
-          ctx.lineWidth = 1.4;
-          tracePolygon(ctx, pos.x, pos.y, pos.r + 4.5, 8, Math.PI / 8);
-          ctx.stroke();
+          if (sprites.shieldBg) {
+            const shieldSz = pos.r * 2.85;
+            ctx.globalAlpha = 0.82;
+            ctx.drawImage(sprites.shieldBg, pos.x - shieldSz / 2, pos.y - shieldSz * 0.48, shieldSz, shieldSz);
+          } else {
+            ctx.strokeStyle = "rgba(223, 190, 120, 0.55)";
+            ctx.lineWidth = 1.4;
+            tracePolygon(ctx, pos.x, pos.y, pos.r + 4.5, 8, Math.PI / 8);
+            ctx.stroke();
+          }
           ctx.restore();
         }
 
-        // 5d. 성채 본체 (사령관 규모에 따라 팔각 대요새 / 육각 요새 / 원형 전초기지 / 미점령 점선 링)
+        // 5d. 성채 본체 (PoE 2 공식 금속 프레임·세력 왕관·성채 문장 스프라이트 + 방어력 아크 게이지)
         if (c.isNeutral) {
-          ctx.fillStyle = pal.deep;
+          ctx.fillStyle = "rgba(15, 19, 28, 0.88)";
           ctx.strokeStyle = pal.bright;
           ctx.lineWidth = 1.6;
           ctx.setLineDash([3, 3]);
@@ -761,80 +874,99 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
           ctx.setLineDash([]);
 
           // 미점령 성채 중앙 '?' 표식
-          ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
+          ctx.fillStyle = "rgba(203, 213, 225, 0.88)";
           ctx.font = `700 ${Math.max(9, Math.round(pos.r * 1.05))}px system-ui, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillText("?", pos.x, pos.y + 0.5);
         } else {
-          const sides = c.commanders >= 400 ? 8 : c.commanders >= 80 ? 6 : 0;
+          const isCitadel = c.commanders >= 400;
+          const isStronghold = c.commanders >= 80;
+          const crownImg =
+            c.faction === "Ezomyte"
+              ? sprites.crownEzomyte
+              : c.faction === "Maraketh"
+                ? sprites.crownMaraketh
+                : sprites.crownKarui;
+          const frameImg = isCitadel ? sprites.frameCitadel : sprites.frameNormal;
+
+          // 성채 원형 세력 배경 코어(어두운 금속 배경 위에 세력 광채 부여)
           const nodeGrad = ctx.createRadialGradient(
-            pos.x - pos.r * 0.25,
-            pos.y - pos.r * 0.25,
+            pos.x - pos.r * 0.22,
+            pos.y - pos.r * 0.22,
             1,
             pos.x,
             pos.y,
             pos.r,
           );
-          nodeGrad.addColorStop(0, pal.bright);
-          nodeGrad.addColorStop(0.55, pal.core);
-          nodeGrad.addColorStop(1, pal.deep);
+          nodeGrad.addColorStop(0, pal.core);
+          nodeGrad.addColorStop(0.68, pal.deep);
+          nodeGrad.addColorStop(1, "#07090e");
 
           ctx.fillStyle = nodeGrad;
-          ctx.strokeStyle = isSelected
-            ? "#fff6d8"
-            : isHovered
-              ? "#f8e4a8"
-              : c.isFrontline && showFrontlines
-                ? "rgba(255, 232, 195, 0.85)"
-                : "rgba(15, 20, 30, 0.9)";
-          ctx.lineWidth = isSelected ? 2.6 : isHovered ? 2.1 : 1.5;
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, pos.r * 0.96, 0, Math.PI * 2);
+          ctx.fill();
 
-          if (sides > 0) {
-            tracePolygon(ctx, pos.x, pos.y, pos.r, sides, sides === 8 ? Math.PI / 8 : -Math.PI / 2);
-            ctx.fill();
-            ctx.stroke();
+          // 내부 공식 아이콘: 대요새·요새는 세력 왕관(crown_*), 전초기지는 성채 문장(castle-emblem)
+          if ((isCitadel || isStronghold) && crownImg) {
+            const iconSz = pos.r * (isCitadel ? 1.56 : 1.46);
+            ctx.drawImage(crownImg, pos.x - iconSz / 2, pos.y - iconSz / 2, iconSz, iconSz);
+          } else if (sprites.castleEmblem) {
+            const embSz = pos.r * 1.38;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(pos.x, pos.y, pos.r * 0.86, 0, Math.PI * 2);
+            ctx.clip();
+            ctx.globalAlpha = 0.86;
+            ctx.drawImage(sprites.castleEmblem, pos.x - embSz / 2, pos.y - embSz / 2, embSz, embSz);
+            // 전초기지 세력 색상 틴트 링으로 100% 세력 식별성 유지
+            ctx.globalCompositeOperation = "color";
+            ctx.fillStyle = pal.core;
+            ctx.fillRect(pos.x - pos.r, pos.y - pos.r, pos.r * 2, pos.r * 2);
+            ctx.restore();
+          }
+
+          // 공식 PoE 2 아틀라스 금속 베젤 링(node-frame-citadel / node-frame-normal)
+          if (frameImg) {
+            const frameSz = pos.r * (isCitadel ? 2.62 : 2.38);
+            ctx.drawImage(frameImg, pos.x - frameSz / 2, pos.y - frameSz / 2, frameSz, frameSz);
           } else {
+            ctx.strokeStyle = isSelected ? "#fff6d8" : pal.bright;
+            ctx.lineWidth = isSelected ? 2.4 : 1.5;
             ctx.beginPath();
             ctx.arc(pos.x, pos.y, pos.r, 0, Math.PI * 2);
-            ctx.fill();
             ctx.stroke();
           }
 
-          // 대요새·요새 내부 문장(다이아몬드 코어 / 성채 피프)
-          if (c.commanders >= 400) {
-            ctx.fillStyle = "rgba(255, 248, 220, 0.92)";
-            tracePolygon(ctx, pos.x, pos.y, pos.r * 0.34, 4, 0);
-            ctx.fill();
-            ctx.strokeStyle = "rgba(10, 12, 18, 0.55)";
-            ctx.lineWidth = 1;
-            ctx.stroke();
-          } else if (c.commanders >= 80) {
-            ctx.fillStyle = "rgba(255, 250, 235, 0.72)";
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, Math.max(2, pos.r * 0.2), 0, Math.PI * 2);
-            ctx.fill();
-          }
-
-          // 5e. 방어 강도(relative_strength) 원호 게이지
+          // 5e. 방어 강도(relative_strength) 원호 게이지 + 세력 테두리 포인트
           const strength = Math.max(0, Math.min(1, c.relativeStrength));
-          const gaugeR = pos.r + 3.1;
+          const gaugeR = pos.r * (isCitadel ? 1.28 : 1.18) + 1.5;
           ctx.beginPath();
-          ctx.strokeStyle = "rgba(8, 10, 16, 0.72)";
-          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = "rgba(8, 10, 15, 0.78)";
+          ctx.lineWidth = 2.6;
           ctx.arc(pos.x, pos.y, gaugeR, 0, Math.PI * 2);
           ctx.stroke();
 
           if (strength > 0.01) {
             ctx.beginPath();
-            ctx.strokeStyle =
-              strength < 0.3
-                ? "#fb923c"
-                : pal.bright;
-            ctx.lineWidth = 2.2;
+            ctx.strokeStyle = strength < 0.3 ? "#fb923c" : pal.bright;
+            ctx.lineWidth = isCitadel ? 2.5 : 2.1;
             ctx.lineCap = "round";
             ctx.arc(pos.x, pos.y, gaugeR, -Math.PI / 2, -Math.PI / 2 + strength * Math.PI * 2);
             ctx.stroke();
+          }
+
+          // 5e-2. 공격받는 성채(UnderAttack) 우상단 공식 교차검 공성 배지
+          if (c.underAttack && sprites.siegeBadge) {
+            const badgeSz = Math.max(15, pos.r * 1.18);
+            const bx = pos.x + pos.r * 0.88;
+            const by = pos.y - pos.r * 0.88;
+            ctx.save();
+            ctx.shadowColor = "rgba(239, 68, 68, 0.9)";
+            ctx.shadowBlur = 8;
+            ctx.drawImage(sprites.siegeBadge, bx - badgeSz / 2, by - badgeSz / 2, badgeSz, badgeSz);
+            ctx.restore();
           }
         }
 
@@ -976,9 +1108,11 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
       highlightedAccountKey,
       watchCastleSet,
       watchAccountSet,
+      showTerrain,
       showTerritory,
       showFrontlines,
       showLabels,
+      spriteEpoch,
     ],
   );
 
@@ -1243,11 +1377,11 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
         }}
       />
 
-      {/* 다크 아틀라스 장식 코너 */}
-      <span className="war-canvas-corner tl" aria-hidden="true" />
-      <span className="war-canvas-corner tr" aria-hidden="true" />
-      <span className="war-canvas-corner bl" aria-hidden="true" />
-      <span className="war-canvas-corner br" aria-hidden="true" />
+      {/* PoE 2 인게임 공식 고딕 장식 코너(battlescreencornerdecor) */}
+      <img src={cornerDecorUrl} alt="" className="war-canvas-corner-art tl" aria-hidden="true" />
+      <img src={cornerDecorUrl} alt="" className="war-canvas-corner-art tr" aria-hidden="true" />
+      <img src={cornerDecorUrl} alt="" className="war-canvas-corner-art bl" aria-hidden="true" />
+      <img src={cornerDecorUrl} alt="" className="war-canvas-corner-art br" aria-hidden="true" />
 
       {/* 우측 상단 전술 컨트롤 HUD */}
       <div className="war-canvas-hud">
@@ -1286,6 +1420,14 @@ export const WarAtlasCanvas: React.FC<WarAtlasCanvasProps> = ({
         </div>
 
         <div className="war-hud-group" role="group" aria-label={txt.hudLayersAria}>
+          <button
+            type="button"
+            className={`war-hud-btn ${showTerrain ? "is-active" : ""}`}
+            title={txt.toggleTerrain}
+            onClick={() => setShowTerrain((v) => !v)}
+          >
+            <MapIcon size={14} />
+          </button>
           <button
             type="button"
             className={`war-hud-btn ${showTerritory ? "is-active" : ""}`}

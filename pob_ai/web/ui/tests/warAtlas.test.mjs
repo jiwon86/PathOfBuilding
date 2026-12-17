@@ -470,6 +470,176 @@ test("성채 탭은 선택한 성채의 군주·지표·인접 성채·이력과
   assert.doesNotMatch(neutral, /Copy link[\s\S]*Highlight this lord/);
 });
 
+test("성채 탭 카드 맨 위에 세력별 공식 성채 초상화 배너를 두고, 공격받는 성채에는 공성 배지 그림을 붙인다", () => {
+  const expected = { 1: "ezomyte", 2: "maraketh", 4: "karui", 79: "neutral" };
+  for (const [index, faction] of Object.entries(expected)) {
+    const html = renderPanel({
+      state: fixture.state1,
+      castles: fixture.state1.castles,
+      selectedCastleIndex: Number(index),
+    });
+    const hero = html.match(/<div class="war-castle-hero ([^"]*)">([\s\S]*?)<div class="war-intel-stats-grid">/);
+    assert.ok(hero, `hero banner for #${index}`);
+    assert.equal(hero[1], `is-${faction}`);
+    const img = hero[2].match(/<img class="war-castle-hero-img"[^>]*>/)?.[0] ?? "";
+    assert.match(img, new RegExp(`src="[^"]*portrait-${faction}\\.webp"`), img);
+    assert.match(img, /alt=""/);
+    assert.match(img, /aria-hidden="true"/);
+    assert.match(hero[2], /<div class="war-castle-hero-shade" aria-hidden="true"><\/div>/);
+    // 배너 안에 성채 제목과 군주가 들어 있고, 배너는 카드의 첫 요소다.
+    assert.match(hero[2], new RegExp(`war-castle-hero-content[\\s\\S]*성채 #${index}[\\s\\S]*군주`));
+    assert.match(html, /<section class="war-card[^"]*"><div class="war-castle-hero /);
+    const siegeIcons = (html.match(/siege-badge\.webp/g) ?? []).length;
+    if (Number(index) === 2) assert.ok(siegeIcons >= 1, "under-attack castle shows the siege badge image");
+  }
+  // state2에서는 공격받는 성채가 없으므로 공성 배지 그림도 없다.
+  const calm = renderPanel({ selectedCastleIndex: 2 }) + renderPanel({ activeTab: "finder" });
+  assert.doesNotMatch(calm, /siege-badge\.webp/);
+  const finder = renderPanel({ activeTab: "finder", state: fixture.state1, castles: fixture.state1.castles });
+  assert.match(finder, /<span class="war-badge war-badge-siege"><img class="war-badge-icon" src="[^"]*siege-badge\.webp" alt="" aria-hidden="true" width="12" height="12"\/>교전/);
+});
+
+test("정복전 초상화·공성 배지 에셋은 실제 WebP 파일이고 지형 토글 문구는 세 언어에 있다", () => {
+  for (const name of ["portrait-ezomyte", "portrait-maraketh", "portrait-karui", "portrait-neutral", "siege-badge"]) {
+    const bytes = fs.readFileSync(path.join(UI_ROOT, `src/assets/war/${name}.webp`));
+    assert.equal(bytes.subarray(0, 4).toString("ascii"), "RIFF", name);
+    assert.equal(bytes.subarray(8, 12).toString("ascii"), "WEBP", name);
+  }
+  assert.deepEqual(
+    ["ko", "en", "ja"].map((lang) => warText(lang).toggleTerrain),
+    ["지도 지형 배경", "Map terrain", "地図の地形背景"],
+  );
+});
+
+// PoE 2 클라이언트 원문(2026-12-17, Content.ggpk 읽기). 규칙 탭의 "공식" 문구가 이것과 어긋나면 안 된다.
+// tagline=LeagueStandardConquerors 첫 문단, stronghold·desc=ConquerorsFactions, 나머지=ClientStrings·BaseItemTypes·CurrencyItems.
+const CLIENT_TEXT = {
+  ko: {
+    tagline: "군대를 양성하여 레이클라스트 전역에서 적을 정복하십시오.",
+    factions: {
+      ezomyte: ["강 성채", "에조미어인은 전통적인 전투 기법과 다양한 옛 마법에서 힘을 얻습니다. 궁수부터 주문 시전자까지 다양한 원거리 전투원을 보유하고 있습니다."],
+      maraketh: ["사막 성벽", "마라케스인은 사막 평원에서 온 규율 잡힌 산병입니다. 이들에게 쓰러진 자는 이들을 위해 싸우게 됩니다. 번개를 능숙하게 다루며 신속하게 전투를 펼칩니다."],
+      karui: ["섬 요새", "카루이인은 바다를 누비는 사나운 전사입니다. 근접 전투에서 잔혹함을 발휘하고, 원소를 유리하게 활용하며, 선조를 불러 승리로 이끌어 주기를 청합니다."],
+    },
+    influence: ["진영 영향력 패널", "점령 중인 성", "희귀도 보너스", "진영 배신하기"],
+    missions: "성을 공격하려면 먼저 연결된 임무 노드를 모두 완료해야 합니다.",
+    bloodmoonItem: ["실라스의 징표", "성에 혈월을 적용하여 시간이 지남에 따라 주둔군의 위력을 감소시킵니다."],
+    outpost: ["고용 전초기지", "이 전초기지에 연결된 지도를 완료하면 이곳에서 병력을 고용할 수 있습니다.\n완료 시 연결된 지도의 난이도에 따라 고용할 수 있는 병력의 수가 결정됩니다."],
+    forgemarkErrors: ["제련의 징표 속성에는 적용할 수 없습니다.", "피의 징표 속성은 최대 1개만 보유할 수 있습니다."],
+  },
+  en: {
+    tagline: "Raise an army and conquer your foes across Wraeclast.",
+    factions: {
+      ezomyte: ["River Keep", "The Ezomytes find strength in traditional warfare techniques and a variety of old magicks. They have many ranged combatants, from bowmen to spell casters."],
+      maraketh: ["Desert Rampart", "The Maraketh are disciplined skirmishers from the desert plains. Those who fall to them, fight for them. They are masters of lightning and fast-paced combat."],
+      karui: ["Island Stronghold", "The Karui are fierce seafaring warriors. They are brutal in close combat, utilise the elements to their advantage, and call upon their ancestors to guide them to victory."],
+    },
+    influence: ["Faction Influence Panel", "Castles Controlled", "Rarity Bonus", "Betray Faction"],
+    missions: "You must complete all connected Mission nodes before you can attack the Castle.",
+    bloodmoonItem: ["Mark of Silas", "Apply a Bloodmoon to a Castle, draining the garrison power over time"],
+    outpost: ["Recruitment Outpost", "Completing the Map connected to this Outpost will allow you to recruit Troops here.\nThe difficulty of the connected Map when completed determines the number of Troops made available."],
+    forgemarkErrors: ["Cannot be applied to Forgemark modifiers.", "Cannot have more than 1 Bloodmark modifier."],
+  },
+  ja: {
+    tagline: "軍勢を率いてレイクラスト各地の敵を征服せよ。",
+    factions: {
+      ezomyte: ["河の城塞", "エゾマイトは伝統的な戦術と多種多様な古の魔術を強みとする。弓兵から術者まで、多くの遠距離戦闘員を擁している。"],
+      maraketh: ["砂漠の城壁", "マラケスは砂漠の平原を故郷とする規律正しき遊撃兵たちだ。彼らに討たれた者は、彼らのために戦うこととなる。雷の扱いと迅速な戦闘を得意とする。"],
+      karui: ["島の要塞", "カルイは海を渡る獰猛な戦士たちだ。近接戦闘では容赦なく、元素の力を巧みに利用し、祖先の導きによって勝利を掴む。"],
+    },
+    influence: ["派閥の影響力パネル", "支配している城の数", "レアリティボーナス", "派閥を裏切る"],
+    missions: "城を攻撃するには、接続されている全てのミッションノードを完了する必要がある。",
+    bloodmoonItem: ["サイラスの印", "城にブラッドムーンを適用し、時間経過とともに守備隊の戦力を削ぐ。"],
+    outpost: ["徴兵用前哨基地", "この前哨基地に接続されたマップを完了すると、ここで部隊を雇用できる。\n雇用可能な部隊数は、完了時のマップの難易度によって決まる。"],
+    forgemarkErrors: ["フォージマークモッドには適用できません", "ブラッドマークは1個より多く持てません"],
+  },
+};
+
+const decodeHtml = (value) =>
+  value.replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const textsOf = (html, tag, className) =>
+  [...html.matchAll(new RegExp(`<${tag} class="${className}"[^>]*>([^<]*)</${tag}>`, "g"))].map((m) => decodeHtml(m[1]));
+
+test("규칙 탭은 타겟 다음 다섯 번째 탭이고 공식 문구·세 진영·지도 안내를 세 언어로 그린다", () => {
+  const RULE_ICONS = ["icon-faction-castles", "icon-shield", "icon-bloodmoon", "siege-badge", "crest-conquerors"];
+  const labels = { ko: "규칙", en: "Rules", ja: "ルール" };
+  for (const lang of ["ko", "en", "ja"]) {
+    const client = CLIENT_TEXT[lang];
+    const html = renderPanel({ lang, activeTab: "rules" });
+
+    // 탭: 다섯 개, 마지막이 규칙(BookOpen 아이콘)이고 선택돼 있다.
+    const tabs = [...html.matchAll(/<button type="button" role="tab" id="war-intel-tab-([a-z]+)" aria-selected="(true|false)"/g)];
+    assert.deepEqual(tabs.map((m) => m[1]), ["castle", "rankings", "feed", "finder", "rules"], lang);
+    assert.deepEqual(tabs.map((m) => m[2]), ["false", "false", "false", "false", "true"], lang);
+    assert.match(html, new RegExp(`id="war-intel-tab-rules"[^>]*><svg[^>]*lucide-book-open[^>]*>.*?</svg><span>${labels[lang]}</span>`), lang);
+    assert.equal(warText(lang).tabRules, labels[lang]);
+
+    // 머리 카드: 리그 로고, 클라이언트 소개 문구, 출처 표시.
+    assert.match(html, /<section class="war-card war-rules-hero"><img class="war-rules-logo" src="[^"]*logo-conquerors\.webp" alt="[^"]+"/, lang);
+    assert.deepEqual(textsOf(html, "p", "war-rules-tagline"), [client.tagline], lang);
+    assert.equal(textsOf(html, "span", "war-rules-source-pill").length, 1, lang);
+    assert.equal((html.match(/class="war-rules-tag is-official"/g) || []).length, 2, lang);
+    assert.equal((html.match(/class="war-rules-tag is-guide"/g) || []).length, 1, lang);
+
+    // 공식 규칙 다섯 개: 아이콘 순서, 제목·설명, 클라이언트 원문 인용.
+    const items = [...html.matchAll(/<article class="war-rules-item"><span class="war-rules-item-icon"><img src="([^"]*)" alt="" aria-hidden="true"/g)];
+    assert.deepEqual(items.map((m) => path.basename(m[1]).replace(/\.webp$/, "")), RULE_ICONS, lang);
+    assert.equal(textsOf(html, "h4", "war-rules-item-title").length, 5, lang);
+    assert.equal(textsOf(html, "p", "war-rules-item-desc").filter(Boolean).length, 5, lang);
+    // 클라이언트 줄바꿈은 한 줄로 이어 붙인다(일본어는 공백 없이).
+    const joinLines = (value) => value.replace(/\n/g, lang === "ja" ? "" : " ");
+    assert.deepEqual(
+      textsOf(html, "span", "war-rules-item-note"),
+      [
+        client.influence.join(" · "),
+        client.missions,
+        `${client.bloodmoonItem[0]}: ${client.bloodmoonItem[1]}`,
+        `${client.outpost[0]}: ${joinLines(client.outpost[1])}`,
+        client.forgemarkErrors.join(" · "),
+      ],
+      lang,
+    );
+
+    // 세 진영: 초상화, 진영 배지(공식 번역 이름), 거점 이름, 클라이언트 설명 원문.
+    const cards = [...html.matchAll(/<article class="war-rules-faction-card is-([a-z]+)">(.*?)<\/article>/g)];
+    assert.deepEqual(cards.map((m) => m[1]), ["ezomyte", "maraketh", "karui"], lang);
+    for (const [, faction, card] of cards) {
+      assert.match(card, new RegExp(`^<img class="war-rules-faction-thumb" src="[^"]*portrait-${faction}\\.webp" alt="" aria-hidden="true"`), `${lang} ${faction}`);
+      const factionName = faction[0].toUpperCase() + faction.slice(1);
+      assert.match(card, new RegExp(`<div class="war-rules-faction-head"><span class="war-badge war-badge-${faction}">${warFactionLabel(factionName, lang)}</span><span class="war-rules-stronghold">`), `${lang} ${faction}`);
+      assert.deepEqual(
+        [textsOf(card, "span", "war-rules-stronghold")[0], textsOf(card, "p", "war-rules-faction-desc")[0]],
+        client.factions[faction],
+        `${lang} ${faction}`,
+      );
+    }
+
+    // 지도 안내 네 줄.
+    const tipTitles = textsOf(html, "strong", "war-rules-tip-title");
+    const tipDescs = textsOf(html, "p", "war-rules-tip-desc");
+    assert.equal(tipTitles.length, 4, lang);
+    assert.equal(tipDescs.filter(Boolean).length, 4, lang);
+    assert.match(tipDescs[1], /400.*80/, lang);
+    assert.match(tipDescs[2], /#79/, lang);
+    assert.match(tipDescs[3], /45/, lang);
+  }
+});
+
+test("지도 안내의 요새 등급 기준은 캔버스가 실제로 쓰는 사령관 수와 같다", () => {
+  const canvas = fs.readFileSync(path.join(UI_ROOT, "src/war/WarAtlasCanvas.tsx"), "utf8");
+  assert.match(canvas, /const isCitadel = c\.commanders >= 400;/);
+  assert.match(canvas, /const isStronghold = c\.commanders >= 80;/);
+});
+
+test("규칙 탭 그림(로고·문장·아이콘) 및 상단 히어로 배너는 실제 WebP 파일이다", () => {
+  for (const name of ["logo-conquerors", "crest-conquerors", "icon-bloodmoon", "icon-shield", "icon-faction-castles", "war-topbar-hero"]) {
+    const bytes = fs.readFileSync(path.join(UI_ROOT, `src/assets/war/${name}.webp`));
+    assert.equal(bytes.subarray(0, 4).toString("ascii"), "RIFF", name);
+    assert.equal(bytes.readUInt32LE(4) + 8, bytes.length, name);
+    assert.equal(bytes.subarray(8, 12).toString("ascii"), "WEBP", name);
+  }
+});
+
 test("랭킹·피드·타겟 탭은 백엔드 순서를 그대로 그리고 관심 목록 변화를 표시한다", () => {
   const rankings = renderPanel({ activeTab: "rankings", lang: "en" });
   const lords = fixture.state2.lords.map((lord) => lord.account);

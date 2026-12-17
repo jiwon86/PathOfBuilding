@@ -49,6 +49,7 @@ export interface WarTextDict {
   toggleTerritory: string;
   toggleFrontlines: string;
   toggleLabels: string;
+  toggleTerrain: string;
   legendCitadel: string;
   legendFrontline: string;
   legendUnderAttack: string;
@@ -74,6 +75,7 @@ export interface WarTextDict {
   tabRankings: string;
   tabFeed: string;
   tabFinder: string;
+  tabRules: string;
   // 성채 상세 탭
   castleTitle: string;
   castleEmptyTitle: string;
@@ -176,6 +178,7 @@ const KO: WarTextDict = {
   toggleTerritory: "세력권 표시",
   toggleFrontlines: "전선 표시",
   toggleLabels: "성채 번호 표시",
+  toggleTerrain: "지도 지형 배경",
   legendCitadel: "요새(사령관 수에 비례)",
   legendFrontline: "전선 연결",
   legendUnderAttack: "공격받는 중",
@@ -199,6 +202,7 @@ const KO: WarTextDict = {
   tabRankings: "랭킹",
   tabFeed: "피드",
   tabFinder: "타겟",
+  tabRules: "규칙",
   castleTitle: "성채 #{index}",
   castleEmptyTitle: "성채를 선택하세요",
   castleEmptyHint: "지도에서 성채를 누르면 군주, 방어력, 인접 성채와 점령 이력을 볼 수 있습니다.",
@@ -296,6 +300,7 @@ const EN: WarTextDict = {
   toggleTerritory: "Show territory",
   toggleFrontlines: "Show frontlines",
   toggleLabels: "Show castle numbers",
+  toggleTerrain: "Map terrain",
   legendCitadel: "Fortress (sized by commanders)",
   legendFrontline: "Frontline link",
   legendUnderAttack: "Under attack",
@@ -319,6 +324,7 @@ const EN: WarTextDict = {
   tabRankings: "Rankings",
   tabFeed: "Feed",
   tabFinder: "Targets",
+  tabRules: "Rules",
   castleTitle: "Castle #{index}",
   castleEmptyTitle: "Select a castle",
   castleEmptyHint: "Click a castle on the map to see its lord, strength, neighbours and capture history.",
@@ -416,6 +422,7 @@ const JA: WarTextDict = {
   toggleTerritory: "勢力圏を表示",
   toggleFrontlines: "前線を表示",
   toggleLabels: "城塞番号を表示",
+  toggleTerrain: "地図の地形背景",
   legendCitadel: "要塞(司令官数に比例)",
   legendFrontline: "前線の連結",
   legendUnderAttack: "攻撃を受けている",
@@ -439,6 +446,7 @@ const JA: WarTextDict = {
   tabRankings: "ランキング",
   tabFeed: "フィード",
   tabFinder: "ターゲット",
+  tabRules: "ルール",
   castleTitle: "城塞 #{index}",
   castleEmptyTitle: "城塞を選択してください",
   castleEmptyHint: "マップ上の城塞を押すと、君主・防御力・隣接城塞・占領履歴を確認できます。",

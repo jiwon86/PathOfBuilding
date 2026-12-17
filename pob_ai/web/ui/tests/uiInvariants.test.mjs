@@ -96,19 +96,25 @@ test("글로벌 주 메뉴(POB · 빌드 가이드 · DB · 정복전)는 모두
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.db", "DB"\)\}<\/span>/);
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.war", "War Map"\)\}<\/span>/);
 
-  const baseNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item") && !s.includes(":hover") && !s.includes(".is-db") && !s.includes(".is-active") && !s.includes(":focus-visible") && !s.includes("> span"));
+  const baseNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item") && !s.includes(":hover") && !s.includes(".is-db") && !s.includes(".is-war") && !s.includes(".is-active") && !s.includes(":focus-visible") && !s.includes("> span"));
   const dbNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-db") && !s.includes(":hover") && !s.includes("::before"));
+  const warNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-war") && !s.includes(":hover") && !s.includes(".is-active") && !s.includes("::before") && !s.includes("::after") && !s.includes("> "));
   assert.ok(baseNav.length > 0, ".site-nav-item 기본 규칙이 존재해야 합니다.");
   assert.ok(dbNav.length > 0, ".site-nav-item.is-db 규칙이 존재해야 합니다.");
+  assert.ok(warNav.length > 0, ".site-nav-item.is-war 규칙이 존재해야 합니다.");
 
   const baseSize = getDecl(baseNav[baseNav.length - 1].body, "font-size");
   const baseWeight = getDecl(baseNav[baseNav.length - 1].body, "font-weight");
   const dbSize = getDecl(dbNav[dbNav.length - 1].body, "font-size") ?? baseSize;
   const dbWeight = getDecl(dbNav[dbNav.length - 1].body, "font-weight") ?? baseWeight;
+  const warSize = getDecl(warNav[warNav.length - 1].body, "font-size") ?? baseSize;
+  const warWeight = getDecl(warNav[warNav.length - 1].body, "font-weight") ?? baseWeight;
 
   assert.equal(baseSize, "13px", "주 메뉴 기본 폰트 크기는 13px로 고정되어야 합니다.");
   assert.equal(dbSize, baseSize, "DB 탭의 폰트 크기가 다른 주 메뉴 항목과 동일해야 합니다.");
   assert.equal(dbWeight, baseWeight, "DB 탭의 폰트 굵기가 다른 주 메뉴 항목과 동일해야 합니다.");
+  assert.equal(warSize, baseSize, "정복전 탭의 폰트 크기가 다른 주 메뉴 항목과 동일해야 합니다.");
+  assert.equal(warWeight, baseWeight, "정복전 탭의 폰트 굵기가 다른 주 메뉴 항목과 동일해야 합니다.");
 });
 
 test("활성 황금 버튼(.btn.btn-gold-active)은 호버 시 .btn:hover 회색 스타일에 덮이지 않는다", () => {

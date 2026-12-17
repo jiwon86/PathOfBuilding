@@ -174,7 +174,8 @@ export interface WarErrorBody {
 
 export type WarPlaybackMode = "live" | "timelapse" | "chronicle";
 
-export type WarIntelTab = "castle" | "rankings" | "feed" | "finder";
+/** 인텔 패널 탭. rules는 공식 리그 규칙·세력 설명과 지도 읽는 법이다. */
+export type WarIntelTab = "castle" | "rankings" | "feed" | "finder" | "rules";
 
 export type WarPlaybackSpeed = 1 | 4 | 12;
 
