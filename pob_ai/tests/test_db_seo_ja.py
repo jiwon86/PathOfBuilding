@@ -14,8 +14,9 @@ from xml.etree import ElementTree as ET
 import pytest
 
 from pob_ai.games import GameId
+from pob_ai.web.build_db_bundle import _write_gzip_artifact
 from pob_ai.web.db_seo import DbSeoService
-from pob_ai.web.db_store import DbStore
+from pob_ai.web.db_store import SCHEMA_VERSION, DbStore
 from pob_ai.web.guides_store import GuidesStore, empty_guide_document
 from pob_ai.web.i18n_bundle import (
     DEFAULT_BUNDLE_DIR,
@@ -286,6 +287,77 @@ def test_translated_lists_details_and_shards(
         assert escape(japanese["exactStats"][row["stats"][0]]) in body
         versioned = f"{path}/{tree_version}:{row['id']}"
         assert _render(seo, versioned, "ja") == _render(seo, detail, "ja")
+
+
+@pytest.mark.parametrize(
+    ("game", "category", "item_id", "kind", "name"),
+    [
+        ("poe2", "items", "morior-invictus", "unique", "Morior Invictus"),
+        ("poe1", "socketables", "jewel--watchers-eye", "jewel", "Watcher's Eye"),
+    ],
+)
+def test_unique_mod_pool_summary_uses_active_examples_in_each_language(
+    tmp_path: Path,
+    bundle: I18nBundle,
+    game: GameId,
+    category: str,
+    item_id: str,
+    kind: str,
+    name: str,
+) -> None:
+    directory = tmp_path / game
+    row = {
+        "id": item_id,
+        "name": name,
+        "kind": kind,
+        "modPoolCount": 4,
+    }
+    detail = {
+        "item": {"variants": ["Spirit (Pre 0.2.0)", "Spirit"]},
+        "modPools": [
+            {"options": [{"label": "Legacy Spirit", "legacy": True}]},
+            {
+                "options": [
+                    {"label": "Spirit", "labelKo": "정신력", "labelJa": "スピリット"},
+                    {"label": "Life & Mana"},
+                    {
+                        "label": "Movement Speed",
+                        "lines": ["3% increased Movement Speed"],
+                    },
+                    {"label": "Fourth option"},
+                ]
+            },
+        ],
+    }
+    manifest = {
+        "game": game,
+        "schemaVersion": SCHEMA_VERSION,
+        "treeVersion": bundle.dictionary(game, "ko").tree_version,
+        "files": {
+            "index": _write_gzip_artifact(
+                directory / "index.json.gz", {"game": game, category: [row]}
+            ),
+            category: _write_gzip_artifact(
+                directory / f"{category}.json.gz", {item_id: detail}
+            ),
+        },
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    service = DbSeoService(DbStore(tmp_path), i18n_bundle=bundle, seo_locales=_LOCALES)
+    for lang, label, count, example, stat in (
+        ("ko", "부여 가능한 옵션", "4종", "정신력", "이동 속도 3% 증가"),
+        ("en", "Possible modifiers", "4", "Spirit", "Movement Speed"),
+        ("ja", "付与可能なモッド", "4種類", "スピリット", "移動スピードが3%増加する"),
+    ):
+        if lang == "ja" and game == "poe1":
+            continue
+        page = _render(service, f"/db/{game}/{category}/{item_id}", lang)
+        assert f"<dt>{label}</dt><dd>{count}</dd>" in page
+        assert f"<li>{example}</li>" in page
+        assert f"<li>{stat}</li>" in page
+        assert "<li>Life &amp; Mana</li>" in page
+        assert "Fourth option" not in page
+        assert "Legacy Spirit" not in page and "Pre 0.2.0" not in page
 
 
 def test_japanese_stat_templates_on_db_details(

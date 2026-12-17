@@ -47,6 +47,7 @@ from .db_history import (
     read_snapshot,
     snapshot_digest,
 )
+from .db_item_mod_pools import attach_mod_pools, pob_mod_pools
 from .db_store import (
     LOCAL_DB_BUNDLE_DIR,
     SCHEMA_VERSION,
@@ -411,6 +412,8 @@ def _build_items_section(
             detail["league"] = str(row["league"])
         if variants_out:
             detail["variants"] = variants_out
+        if pools := pob_mod_pools(detail, row):
+            detail["modPools"] = pools
         details[item_id] = detail
 
     for row in bases:
@@ -647,9 +650,15 @@ def _build_socketables_section(
 _DETAIL_CATEGORIES: tuple[str, ...] = ("items", "gems", "socketables")
 # 다시 빌드할 때마다 새로 계산하는 파생 필드. 기존 번들에서 섹션을 읽을 때 지운다.
 _DERIVED_ROW_KEYS: dict[str, tuple[str, ...]] = {
-    "items": ("summaryLines", "defenceType", "latestChange", "hasLegacyHistory"),
+    "items": (
+        "summaryLines",
+        "defenceType",
+        "latestChange",
+        "hasLegacyHistory",
+        "modPoolCount",
+    ),
     "gems": ("summaryLine", "latestChange"),
-    "socketables": ("latestChange",),
+    "socketables": ("latestChange", "modPoolCount"),
 }
 _DERIVED_DETAIL_KEYS: tuple[str, ...] = ("history", "versions")
 _MAX_SUMMARY_LINES = 2
@@ -1818,6 +1827,11 @@ def load_game_sections(bundle_dir: Path, game: GameId) -> GameSections:
         for detail in category_details.values():
             for key in _DERIVED_DETAIL_KEYS:
                 detail.pop(key, None)
+    # 구번들은 원문 변형만 복원할 수 있다. 엔진이 추출한 별도 옵션은 그대로 보존한다.
+    for detail in details["items"].values():
+        if detail.get("kind") == "unique" and "modPools" not in detail:
+            if pools := pob_mod_pools(detail, {}):
+                detail["modPools"] = pools
     export_errors = manifest.get("exportErrors")
     return GameSections(
         game=game,
@@ -2589,6 +2603,7 @@ def write_game_bundle(
     index, details = sections.index, sections.details
     _apply_client_granted_skills(sections, history_dir, item_assets)
     _attach_summaries(sections)
+    attach_mod_pools(game, index, details)
 
     content = project_snapshot(
         game,

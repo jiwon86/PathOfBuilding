@@ -40,6 +40,7 @@ pob_ai/web/locales/**
 !pob_ai/web/data/
 pob_ai/web/data/**
 !pob_ai/web/data/unique_flavour.json.gz
+!pob_ai/web/data/db_random_mod_pools.json
 !pob_ai/web/data/i18n/
 pob_ai/web/data/i18n/**
 !pob_ai/web/data/i18n/manifest.json

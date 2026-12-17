@@ -1901,6 +1901,36 @@ class DbSeoService:
             for c in cats
         ]
 
+    def _mod_pool_examples(
+        self,
+        game: GameId,
+        pools: list[dict[str, Any]],
+        lang: LangCode,
+        ja: _JapaneseDb | None,
+    ) -> list[str]:
+        # 대형 옵션 풀의 전체 목록은 상세 UI에서 제공한다. SSR은 현행 예시만 보여 준다.
+        examples: list[str] = []
+        suffix = {"ko": "Ko", "ja": "Ja", "en": ""}[lang]
+        for pool in pools:
+            for option in pool["options"]:
+                if option.get("legacy"):
+                    continue
+                label = option.get(f"label{suffix}")
+                lines = option.get(f"lines{suffix}")
+                if not label and not lines:
+                    lines = option.get("lines") or []
+                    if lang == "ko":
+                        lines = [self._translate_stat(game, line) for line in lines]
+                    elif lang == "ja" and ja:
+                        lines = [ja.stat(line) for line in lines]
+                text = label or " / ".join(lines) or option["label"]
+                example = _compact_text(text)
+                if example and example not in examples:
+                    examples.append(example)
+                    if len(examples) == 3:
+                        return examples
+        return examples
+
     def _render_item_detail(
         self,
         index_html: Path,
@@ -1965,6 +1995,8 @@ class DbSeoService:
         if not isinstance(item_obj, dict):
             item_obj = {}
 
+        count = row.get("modPoolCount")
+        pools = detail.get("modPools") if count else None
         if category == "items":
             for key in ("implicits", "explicits", "enchantModifiers"):
                 vals = item_obj.get(key)
@@ -2041,7 +2073,7 @@ class DbSeoService:
             summary_facts.extend(self._format_item_properties(item_obj, lang))
 
             variants = item_obj.get("variants") or detail.get("variants")
-            if isinstance(variants, list) and variants:
+            if not pools and isinstance(variants, list) and variants:
                 var_labels = [
                     str(v.get("name") or v.get("label") or "")
                     if isinstance(v, dict)
@@ -2217,7 +2249,7 @@ class DbSeoService:
                     )
                 )
             variants = item_obj.get("variants")
-            if isinstance(variants, list) and variants:
+            if not pools and isinstance(variants, list) and variants:
                 var_labels = [str(v) for v in variants[:10] if isinstance(v, str) and v]
                 if var_labels:
                     extra_sections.append(
@@ -2228,6 +2260,17 @@ class DbSeoService:
                             var_labels,
                         )
                     )
+
+        if pools:
+            label, value, heading = {
+                "ko": ("부여 가능한 옵션", f"{count}종", "옵션 예시"),
+                "ja": ("付与可能なモッド", f"{count}種類", "モッドの例"),
+                "en": ("Possible modifiers", str(count), "Modifier examples"),
+            }[lang]
+            summary_facts.append((label, value))
+            extra_sections.append(
+                (heading, self._mod_pool_examples(game, pools, lang, ja))
+            )
 
         if category == "items":
             flavour = item_obj.get("flavourText")

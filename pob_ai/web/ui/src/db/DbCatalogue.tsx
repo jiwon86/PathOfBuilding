@@ -173,7 +173,8 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
   const activePackClasses =
     packs[game]?.lang === (isJaPoe2 ? "ja" : "ko") ? packs[game]?.classes : undefined;
   const cardBadges=(r:DbListRow)=><>{r.latest&&<ChangeBadge direction={r.latest}/>}
-    {r.legacy&&<span className="db-badge change-legacy">{tKey("db.badge.changeHistory","Change history")}</span>}</>;
+    {r.legacy&&<span className="db-badge change-legacy">{tKey("db.badge.changeHistory","Change history")}</span>}
+    {(r.modPoolCount??0)>0&&<span className="db-badge mod-pool-badge">{tKey("db.badge.randomMods","Random mods")} {r.modPoolCount!.toLocaleString()}</span>}</>;
   const visibleTags=useMemo(()=>category==="gems"?[...new Set(rows.flatMap(r=>r.tags))].sort():[],[category,rows]);
   return <div className="db-body"><section className="db-list-pane" aria-label={tKey("db.catalogue.aria","DB catalogue")}>
     <DbTabHeader game={game} category={category} version={category==="passives"?tree.data?.treeVersion:index?.treeVersion}>
@@ -215,7 +216,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
           <div className="db-card-head"><Art row={r} category={category} assets={atlas.data}/><span className="db-card-names"><strong>{name(r)}</strong>{secondary(r)&&<small>{secondary(r)}</small>}</span></div>
           <div className="db-card-meta"><span>{(category==="items" && subtype(r)) || facetLabel("kind",r.kind,game,facetLang)}</span>{r.level!=null&&<span>Lv. {r.level}</span>}</div>
           {r.lines.length>0&&<div className="db-card-summary">{r.lines.slice(0,2).map((s,i)=><p key={i}>{useLocalizedStats?translateStatLine(game,s).text:s}</p>)}</div>}
-          {(r.latest||r.legacy)&&<div className="db-card-badges">{cardBadges(r)}</div>}</a>)}</div>}
+          {(r.latest||r.legacy||(r.modPoolCount??0)>0)&&<div className="db-card-badges">{cardBadges(r)}</div>}</a>)}</div>}
     </div>
     <div className="db-pager"><small>{loaded&&sorted.length>0?(page-1)*PAGE+1+"–"+Math.min(page*PAGE,sorted.length)+" / "+sorted.length.toLocaleString():""}</small>
       <button disabled={page<=1} aria-label={tKey("db.pager.prev","Previous page")} onClick={()=>update("page",String(page-1))}><ChevronLeft size={16}/></button>

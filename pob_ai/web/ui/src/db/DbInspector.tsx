@@ -9,6 +9,7 @@ import { PoeGemTooltip, PoeItemTooltip, PoePassiveTooltip, PoeRuneTooltip } from
 import { passivePrerequisites } from "../passiveNodeUnlock";
 import type { GameId, ItemSummary, TreeAssetManifest, TreeLayout } from "../types";
 import { DbActions, requirementContext, type ActionTarget } from "./DbActions";
+import { DbItemModPools } from "./DbItemModPools";
 import type { DbBuildBridge } from "./buildBridge";
 import { useDbDetail } from "./data";
 import { facetLabel } from "./rows";
@@ -119,6 +120,13 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     const defaultVariant = variants.length > 0 ? defaultVariantOf(d.item, variants) : undefined;
     const activeVariant = variant ?? defaultVariant;
     const item = activeVariant?.item ?? d.item;
+    const variantIds = new Set(variants.map(v => v.index));
+    const handleSelectVariant = pinned && variants.length > 0
+      ? (nextIndex: number) => {
+          if (!variantIds.has(nextIndex)) return;
+          setOption("variant", defaultVariant && nextIndex === defaultVariant.index ? "" : String(nextIndex));
+        }
+      : undefined;
     return <>{variants.length > 0 && activeVariant && <div className="db-options">{pick(
       tKey("db.variant", "Variant"),
       "variant",
@@ -127,6 +135,15 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
       next => setOption("variant", defaultVariant && next === String(defaultVariant.index) ? "" : next),
     )}</div>}
       <div className="db-tooltip"><PoeItemTooltip game={game} item={item} playerContext={player} floating={false} /></div>
+      {d.modPools && d.modPools.length > 0 && (
+        <DbItemModPools
+          key={game + "/" + id}
+          game={game}
+          modPools={d.modPools}
+          activeVariantIndex={activeVariant?.index}
+          onSelectVariant={handleSelectVariant}
+        />
+      )}
       {actions({ type: "item", item }, String(activeVariant?.index ?? ""))}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
   }
   if (detail.category === "gems") {
@@ -199,6 +216,9 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   }
   const d = detail.value;
   if (d.item) return <><div className="db-tooltip"><PoeItemTooltip game={game} item={d.item} floating={false} playerContext={player} /></div>
+    {d.modPools && d.modPools.length > 0 && (
+      <DbItemModPools key={game + "/" + id} game={game} modPools={d.modPools} />
+    )}
     {actions({ type: "item", item: d.item }, "")}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
   const slots = d.slotOrder?.length ? d.slotOrder : Object.keys(d.runeBySlot ?? {});
   const slot = opts.get("slot") ?? slots[0];

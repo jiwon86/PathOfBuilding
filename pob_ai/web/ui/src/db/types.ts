@@ -85,6 +85,7 @@ export interface DbItemRow extends DbRow {
   slotGroup: string;
   league?: string | null;
   variantCount?: number;
+  modPoolCount?: number;
   changesPassiveTree?: boolean;
   defenceType?: string | null;
   summaryLines?: string[];
@@ -112,6 +113,7 @@ export interface DbSocketableRow extends DbRow {
   baseNameKo?: string | null;
   slots: string[];
   summaryLine?: string | null;
+  modPoolCount?: number;
 }
 export interface DbIndex {
   historyMeta?: DbHistoryMeta;
@@ -125,6 +127,27 @@ export interface DbIndex {
   gems: DbGemRow[];
   socketables: DbSocketableRow[];
 }
+export interface DbItemModPoolOption {
+  id: string;
+  label: string;
+  labelKo?: string | null;
+  labelJa?: string | null;
+  lines: string[];
+  linesKo?: string[] | null;
+  linesJa?: string[] | null;
+  tags?: string[];
+  legacy?: boolean;
+  variantIndex?: number | null;
+}
+export interface DbItemModPoolGroup {
+  id: string;
+  titleEn: string;
+  titleKo: string;
+  titleJa?: string | null;
+  slotRange?: string | null;
+  source: "pob_variant" | "client_ggpk" | "pob_special";
+  options: DbItemModPoolOption[];
+}
 export interface DbItemDetail {
   id: string;
   kind: "unique" | "base";
@@ -133,6 +156,7 @@ export interface DbItemDetail {
   itemType: string;
   slotGroup: string;
   variants?: Array<{ index: number; label: string; item: ItemSummary }>;
+  modPools?: DbItemModPoolGroup[];
   history?: DbHistoryEntry[];
   datamined?: Record<string, unknown> | null;
 }
@@ -194,6 +218,7 @@ export interface DbSocketableDetail {
   runeBySlot?: Record<string, SlotRuneEntry>;
   slotOrder?: string[];
   item?: ItemSummary | null;
+  modPools?: DbItemModPoolGroup[];
   history?: DbHistoryEntry[];
   datamined?: Record<string, unknown> | null;
 }

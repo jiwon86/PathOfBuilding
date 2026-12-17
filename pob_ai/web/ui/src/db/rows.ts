@@ -15,7 +15,7 @@ export interface DbListRow {
   icon?: string | null;
   kind: string; slots: string[]; tags: string[]; groups: string[]; materials: string[]; color?: string;
   type?: string; defence?: string | null; level?: number; ascendancy?: string | null; node?: TreeLayoutNode;
-  lines: string[]; latest?: ChangeDirection | null; legacy?: boolean; text: string;
+  lines: string[]; latest?: ChangeDirection | null; legacy?: boolean; modPoolCount?: number; text: string;
   /** 일본어(ja) 검색 정규화(NFKC·카타카나→히라가나·중점/공백 제거) 적용 색인 문자열 */
   jaSearchText?: string;
 }
@@ -250,7 +250,7 @@ export function buildRows(
       id: r.id, name: r.name, ko: r.nameKo, sub: r.baseName, subKo: r.baseNameKo,
       ...(isJaPoe2 ? { localized, subLocalized } : {}),
       kind: r.kind, icon: r.iconUrl, groups: [r.kind], slots: [r.slotGroup], type: r.itemType, defence: r.defenceType, level: r.reqLevel,
-      tags: [r.itemType, ...(r.league ? [r.league] : [])], materials: [], lines: r.summaryLines ?? [], latest: r.latestChange, legacy: r.hasLegacyHistory,
+      tags: [r.itemType, ...(r.league ? [r.league] : [])], materials: [], lines: r.summaryLines ?? [], latest: r.latestChange, legacy: r.hasLegacyHistory, modPoolCount: r.modPoolCount,
     };
   });
   else if (category === "gems") rows = index.gems.map(r => {
@@ -279,7 +279,7 @@ export function buildRows(
       ...(isJaPoe2 ? { localized, subLocalized } : {}),
       kind: r.kind,
       icon: r.iconUrl, slots: r.slots, tags: [], groups: [r.kind === "jewel" ? (r.id.startsWith("jewel--base--") ? "base-jewel" : "unique-jewel") : r.kind],
-      materials: [], level: r.reqLevel, lines: r.summaryLine ? [r.summaryLine] : [], latest: r.latestChange,
+      materials: [], level: r.reqLevel, lines: r.summaryLine ? [r.summaryLine] : [], latest: r.latestChange, modPoolCount: r.modPoolCount,
     };
   });
   return rows.map(r => {

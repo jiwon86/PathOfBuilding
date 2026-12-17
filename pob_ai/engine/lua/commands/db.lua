@@ -166,6 +166,56 @@ local function hiddenBaseIndex()
 	return rows
 end
 
+-- PoE1 ItemsTab:UpdateAffixControl의 미선택 상태. CanHaveMod가 대체 베이스와
+-- 장막 전용 태그를 적용한다.
+local function specialModPools(item)
+	local rare = item.rareLikeUnique
+	local pools = support.array()
+	local function addPool(id, modType, limit)
+		if limit == 0 then return end
+		local options = support.array()
+		for modId, mod in pairs(item.affixes) do
+			if (not modType or mod.type == modType) and not item:CheckIfModIsDelve(mod) and item:CanHaveMod(mod) then
+				options[#options + 1] = support.object({
+					id = modId,
+					label = assert(mod[1], "Missing modifier text: " .. modId),
+					lines = support.array({ unpack(mod) }),
+					tags = support.array({ unpack(mod.modTags or { }) }),
+				})
+			end
+		end
+		assert(#options > 0, "Empty modifier pool: " .. id)
+		table.sort(options, function(a, b) return a.id < b.id end)
+		pools[#pools + 1] = support.object({
+			id = id,
+			-- Cane은 장막 옵션 총 3개를 접두·접미 각각 최대 2개로 나눈다.
+			slotRange = item.title == "Cane of Kulemak" and "1-2" or tostring(limit),
+			options = options,
+		})
+	end
+	if rare.ignoreModType then
+		addPool("modifiers", nil, rare.prefixLimit)
+	else
+		addPool("prefix", "Prefix", rare.prefixLimit)
+		addPool("suffix", "Suffix", rare.suffixLimit)
+	end
+	return pools
+end
+
+-- PoE2 Data/Uniques/Special/Generated.lua는 Loreweave의 첫 줄만 raw에 넣는다.
+-- Variant 라벨에 추가된 공백만 제거하면 원본 Exclusive 모드 ID가 된다.
+local function loreweaveVariantLines(item)
+	local lines = support.object()
+	for _, label in ipairs(item.variantList) do
+		local id = "UniqueLoreweave" .. label:gsub(" ", "")
+		local mod = assert(data.itemMods.Exclusive[id], "Missing Loreweave modifier: " .. id)
+		if #mod > 1 then
+			lines[label] = support.array({ unpack(mod) })
+		end
+	end
+	return next(lines) and lines or nil
+end
+
 --- PoB 유니크 및 베이스 장비 전체 스냅샷을 결정적 순서로 추출한다.
 commands["db.export_items"] = function()
 	support.requireBuild()
@@ -205,6 +255,21 @@ commands["db.export_items"] = function()
 			})
 		end)
 		if ok and row then
+			local extract, field
+			-- 구버전은 rareLikeUnique 자체가 없고, Dread Captain's Cutlass는 일반 희귀 풀이다.
+			if not isPoE2 and item.rareLikeUnique and item.affixes ~= data.itemMods.Explicit then
+				extract, field = specialModPools, "specialModPools"
+			elseif isPoE2 and item.title == "Loreweave" then
+				extract, field = loreweaveVariantLines, "variantLines"
+			end
+			if extract then
+				local success, result = pcall(extract, item)
+				if success then
+					row[field] = result
+				else
+					recordError(errors, field, row.title, result)
+				end
+			end
 			uniques[#uniques + 1] = row
 		elseif not ok then
 			recordError(errors, "unique", item.title or item.name, row)
