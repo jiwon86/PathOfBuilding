@@ -57,8 +57,8 @@
             "statTemplates": 20527,
             "supportNamesAddedFromSource": 252
           },
-          "sha256": "10ac7d00d381891d1526012a3f9a3ce426953089c6a8ca6bbd5512d97af18d99",
-          "sourceCacheFingerprintSha256": "92854dc2a0911b3caeb8779a49a6582659c17627b6e9f4a61b67e8b89270c3f6",
+          "sha256": "5164e093180bb0fbe8e99e8c432dba34154a11cf10dc9210bf2385732927408a",
+          "sourceCacheFingerprintSha256": "d9ae2bdc83c724d30c6e799a7a40a75c69d09832378de76e4bb65fe18155b473",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",
@@ -75,20 +75,20 @@
     "poe2": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 101771,
+          "bytes": 101658,
           "coverage": {
-            "labels": 580,
-            "labelsKo": 580,
+            "labels": 579,
+            "labelsKo": 579,
             "neutralChoices": 5,
             "staticTooltips": 270,
             "staticTooltipsKo": 270,
-            "subSections": 93,
-            "subSectionsKo": 93,
+            "subSections": 92,
+            "subSectionsKo": 92,
             "textChoices": 133,
             "textChoicesKo": 133
           },
-          "fingerprint": "89b2a3d0dd9fa21b047578f15c5218d09f3b371167c86caee8b459501b293077",
-          "sha256": "3eb3a813d162eb682f399d92c192a22db03cdb94063f79f7c2b774094464018c",
+          "fingerprint": "7f2129544d83eff0aba22f432f173ff5d815dc6e88c921851e481922ed67c1cc",
+          "sha256": "4254b80af2885f7860b74fcb0a4e7d9246158bc0b6c11438f7ac633041d3b46e",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",
@@ -103,14 +103,14 @@
           "unavailableSources": []
         },
         "keywords": {
-          "bytes": 641163,
+          "bytes": 642424,
           "coverage": {
             "definitionsKo": 905,
-            "keywords": 910,
+            "keywords": 913,
             "termsKo": 907
           },
-          "sha256": "a32732274daead1d577933011be29e6346e7d6b76189dcd0d633a60618b2287e",
-          "sourceCacheFingerprintSha256": "43d0aee2034f40ff8913893070a7e766d7431c405023fa0d92e4323dca07b8aa",
+          "sha256": "0593fec7f41b6d537a5235e9c3bcfef4da35c48f0138fe0b32c39fda5f732bee",
+          "sourceCacheFingerprintSha256": "d27c838443bfef68ced09d21a337385a01dae2a91412408ca541598b075cbf20",
           "sourceCacheFormat": 5,
           "sources": [
             "repoe-keywords",
@@ -121,10 +121,10 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 9144741,
+          "bytes": 9148228,
           "coverage": {
             "classes": 39,
-            "exactStats": 32751,
+            "exactStats": 32754,
             "gems": 1919,
             "items": 6900,
             "nativeTreeNamesMatched": 5420,
@@ -135,12 +135,12 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 9519,
-            "statTemplates": 25401,
+            "statTemplates": 25436,
             "supportNamesAddedFromSource": 0,
             "tradeBases": 1104
           },
-          "sha256": "0609fcf297f89f872394c5b4bd505cae39a0eb3574ddaa0377cc99a896bc6398",
-          "sourceCacheFingerprintSha256": "b89bdf6eaa8e0cb0f5eb1fda5a60b73858a2aa9f5fa99ac3ff34f34fa57ec384",
+          "sha256": "f35eaa5239cf2486cecda9974e9eca6f0057f685e68de8d18fc8dd8aa2211e55",
+          "sourceCacheFingerprintSha256": "488080168c3e44e182cac63063eca56a1e015557aa2833f8488bae708fd2a9e7",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",
