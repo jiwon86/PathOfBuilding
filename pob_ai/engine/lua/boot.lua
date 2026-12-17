@@ -70,7 +70,9 @@ if __pob_ai_checkout.game == "poe2" then
 	-- 1.0 전직 패치는 가장 안쪽에서 ModParser를 감싸므로, 무기 세트 III 패치가 바꾼 파서 위에 얹힌다.
 	require("pob_ai.poe2_weapon_set3").boot(function()
 		require("pob_ai.poe2_release_tree").boot(function()
-			require("pob_ai.poe2_1_0_ascendancies").boot(startHeadless)
+			require("pob_ai.poe2_item_parser").boot(function()
+				require("pob_ai.poe2_1_0_ascendancies").boot(startHeadless)
+			end)
 		end)
 	end)
 else

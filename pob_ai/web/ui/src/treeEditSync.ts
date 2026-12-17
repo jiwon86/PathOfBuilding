@@ -22,7 +22,9 @@ import {
   type TreeGraph,
   type TreeItemEffects,
   type TreePrediction,
+  type UnpredictableReason,
 } from "./treeOptimistic";
+import { isFreeWeaponMastery } from "./passiveNodeUnlock";
 import type { BuildState, TreeBatchOp, TreeLayout, TreeLayoutNode, TreeSyncStatus } from "./types";
 
 const BATCH_DELAY_MS = 450;
@@ -184,7 +186,116 @@ function attributeIndexAfter(ops: readonly TreeBatchOp[], graph: TreeGraph | nul
   return index;
 }
 
-class TreeSyncController {
+/** 낙관적 예측 모델이 의도적으로 서버 단일 트랜잭션에 위임하는 사유 목록. */
+const SERVER_DELEGATED_REASONS: ReadonlySet<UnpredictableReason> = new Set([
+  "mastery",
+  "variant",
+  "weapon_set_switch",
+]);
+
+/** 대기 중 불확실 경로(uncertain)가 확정돼도 결과가 바뀌지 않는 정적 불가 사유. */
+const STATIC_REJECTION_REASONS: ReadonlySet<UnpredictableReason> = new Set([
+  "start_node",
+  "weapon_set_forbidden",
+  "dormant_conflict",
+  "unknown_node",
+]);
+
+/** 주어진 predictOp 실패 사유를 서버 단일 요청으로 위임해야 하는지 판정한다. */
+export function isServerDelegatedReason(reason: UnpredictableReason): boolean {
+  return SERVER_DELEGATED_REASONS.has(reason);
+}
+
+/** 클라이언트 그래프·상태상 확정 불가한 클릭에 대해 사용자 안내 문구를 반환한다. */
+export function localRejectionMessage(
+  reason: UnpredictableReason,
+  click: { node: TreeLayoutNode; opts?: TreeToggleOptions },
+  isKo: boolean,
+): string | null {
+  switch (reason) {
+    case "not_allocated":
+    case "already_allocated":
+      return null;
+    case "unreachable":
+      if ((click.opts?.weaponSet ?? 0) > 0) {
+        return isKo
+          ? "선택한 무기 세트에서 이 노드까지 연결할 수 있는 경로가 없습니다."
+          : "This node cannot be reached from the allocated tree in the selected weapon set.";
+      }
+      return isKo
+        ? "현재 할당된 패시브 트리에서 이 노드까지 연결할 수 없습니다."
+        : "This node cannot be reached from the currently allocated passive tree.";
+    case "point_limit":
+      return isKo
+        ? "전직 포인트 상한을 초과해 이 노드를 할당할 수 없습니다. 기존 전직 노드를 먼저 해제하세요."
+        : "Cannot allocate this node because it exceeds the ascendancy point limit. Refund an ascendancy passive first.";
+    case "weapon_set_forbidden":
+      if (isFreeWeaponMastery(click.node)) {
+        return isKo
+          ? "무기 숙련은 무기 세트 I / II / III 모드에서 배정할 수 있습니다."
+          : "Weapon Masteries must be assigned in Weapon Set I, II, or III mode.";
+      }
+      return isKo
+        ? "키스톤·주얼 소켓·전직 노드는 무기 세트에 할당할 수 없습니다. 공용 일반 모드로 전환하세요."
+        : "Keystones, jewel sockets, and ascendancy passives cannot be allocated to a weapon set. Switch to Main mode.";
+    case "weapon_set_locked":
+      return isKo
+        ? "무기 세트 III와 무기 숙련은 '다재다능한 대가' 노드를 먼저 할당해야 사용할 수 있습니다."
+        : "Weapon Set III and Weapon Masteries require allocating Manifold Master first.";
+    case "dormant_conflict":
+      return isKo
+        ? "비활성 무기 세트에 보존된 노드입니다. 먼저 기존 보존 할당을 해제한 뒤 다시 할당하세요."
+        : "This node has a dormant weapon-set allocation. Remove the inactive allocation first before allocating it again.";
+    case "start_node":
+      return isKo
+        ? "직업·전직 시작 노드는 직접 할당하거나 해제할 수 없습니다."
+        : "Class and ascendancy start nodes cannot be allocated or refunded directly.";
+    case "attribute_locked":
+      return isKo
+        ? "잠긴 능력치 선택지입니다. 해당 선택지를 해금하는 패시브 노드를 먼저 할당하세요."
+        : "This attribute option is locked. Allocate its unlocking passive node first.";
+    case "granted_node":
+      return isKo
+        ? "장착한 아이템이나 성유로 부여된 패시브는 트리에서 직접 해제할 수 없습니다."
+        : "Passives granted by equipped items or anoints cannot be refunded on the tree.";
+    case "unknown_node":
+      return isKo
+        ? "현재 패시브 트리에서 해당 노드를 찾을 수 없습니다."
+        : "That node is not present in the current passive tree.";
+    default:
+      return null;
+  }
+}
+
+/**
+ * 선행 배치 확정 후 대기 중이던 ops에서 이미 충족됐거나 더 이상 유효하지 않은(stale) 항목을 제거한다.
+ * 서버 위임 사유(mastery/variant/weapon_set_switch)는 유지하고, 확정 불가(!result.ok) op는 드롭해
+ * 배치 전체 롤백(400 invalid_argument)을 방지한다.
+ */
+export function filterQueuedTreeOps(
+  graph: TreeGraph | null,
+  items: TreeItemEffects,
+  serverTree: BuildState["tree"],
+  ops: readonly TreeBatchOp[],
+  baseAttributeIndex: number | null = null,
+): TreeBatchOp[] {
+  if (!graph) return [...ops];
+  let prediction = predictionFromState(graph, items, serverTree, baseAttributeIndex);
+  const keep: TreeBatchOp[] = [];
+  for (const op of ops) {
+    if (alreadySatisfied(prediction, op, serverTree.dormantWeaponSets)) continue;
+    const result = predictOp(graph, items, serverTree, prediction, op);
+    if (result.ok) {
+      keep.push(op);
+      prediction = result.prediction;
+    } else if (SERVER_DELEGATED_REASONS.has(result.reason)) {
+      keep.push(op);
+    }
+  }
+  return keep;
+}
+
+export class TreeSyncController {
   private sessionId: string | null = null;
   /** The newest state the server confirmed for this session. */
   private base: BuildState | null = null;
@@ -305,7 +416,21 @@ class TreeSyncController {
     if (alreadySatisfied(prediction, op, base.tree.dormantWeaponSets)) return;
     const result = predictOp(graph, this.host.items(), base.tree, prediction, op);
     if (!result.ok) {
-      this.runSingle(click);
+      if (isServerDelegatedReason(result.reason)) {
+        this.runSingle(click);
+        return;
+      }
+      // 대기 중인 불확실 경로(uncertain) 결과에 따라 유효성이 달라질 수 있으면 선행 배치를 먼저 확정해 재판정한다.
+      if (prediction.uncertain.size > 0 && !STATIC_REJECTION_REASONS.has(result.reason)) {
+        this.runExclusive(async (generation) => {
+          if (!(await this.sendQueued()) || generation !== this.generation) return;
+          this.deferred.unshift(click);
+        });
+        return;
+      }
+      // 클라이언트 그래프·상태상 확정 불가한 클릭은 서버에 보내지 않고 즉시 안내만 표시한다.
+      const msg = localRejectionMessage(result.reason, click, this.host.isKo());
+      if (msg) this.host.reportError(msg);
       return;
     }
     if (result.touched.some((id) => prediction.uncertain.has(id))) {
@@ -338,7 +463,14 @@ class TreeSyncController {
       const graph = this.host.graph();
       if (base && graph && base.sessionId === click.sessionId) {
         const now = predictionFromState(graph, this.host.items(), base.tree, this.baseAttributeIndex);
-        if (alreadySatisfied(now, opForClick(click), base.tree.dormantWeaponSets)) return;
+        const op = opForClick(click);
+        if (alreadySatisfied(now, op, base.tree.dormantWeaponSets)) return;
+        const check = predictOp(graph, this.host.items(), base.tree, now, op);
+        if (!check.ok && !isServerDelegatedReason(check.reason)) {
+          const msg = localRejectionMessage(check.reason, click, this.host.isKo());
+          if (msg) this.host.reportError(msg);
+          return;
+        }
       }
       await this.host.singleToggle(click.node, click.currentlyAllocated, click.opts);
       if (click.opts?.attributeIndex !== undefined) this.baseAttributeIndex = click.opts.attributeIndex;
@@ -435,20 +567,15 @@ class TreeSyncController {
     this.host.changed();
   }
 
-  /** Drops queued clicks the server's last answer already settled (they would be refused). */
+  /** 선행 배치 응답으로 이미 충족되었거나 더 이상 유효하지 않은 대기 클릭을 정리한다. */
   private withoutSettledOps(base: BuildState, ops: TreeBatchOp[]): TreeBatchOp[] {
-    const graph = this.host.graph();
-    if (!graph) return ops;
-    const items = this.host.items();
-    let prediction = predictionFromState(graph, items, base.tree, this.baseAttributeIndex);
-    const keep: TreeBatchOp[] = [];
-    for (const op of ops) {
-      if (alreadySatisfied(prediction, op, base.tree.dormantWeaponSets)) continue;
-      keep.push(op);
-      const result = predictOp(graph, items, base.tree, prediction, op);
-      if (result.ok) prediction = result.prediction;
-    }
-    return keep;
+    return filterQueuedTreeOps(
+      this.host.graph(),
+      this.host.items(),
+      base.tree,
+      ops,
+      this.baseAttributeIndex,
+    );
   }
 
   private finishBatch(flight: Flight, outcome: BatchOutcome): void {

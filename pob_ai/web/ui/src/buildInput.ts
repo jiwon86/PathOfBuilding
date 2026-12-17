@@ -19,12 +19,19 @@ const URL_OCCURRENCE_RE = new RegExp(
 const ITEM_CLIPBOARD_HEADER_RE =
   /^(?:Item Class|Rarity|아이템 (?:종류|유형|클래스|희귀도|등급)|희귀도|アイテムクラス|アイテム種類|レアリティ)\s*[:：]/m;
 
-export type BuildInputKind = "empty" | "url" | "share-url" | "xml" | "build" | "code";
+const POE_NINJA_ID_RE = /^[A-Za-z0-9_-]{3,64}$/;
+
+export type BuildInputKind = "empty" | "url" | "share-url" | "xml" | "build" | "code" | "invalid-url";
 export type BuildInputErrorCode =
   | "item_clipboard"
   | "multiple_or_prose_url"
   | "unsupported_url"
+  | "invalid_poe_ninja_url"
   | "url_required";
+
+type PoeNinjaPathCheck =
+  | { valid: true }
+  | { valid: false; kind: "character" | "list" | "format" };
 
 export class BuildInputError extends Error {
   code: BuildInputErrorCode;
@@ -38,6 +45,94 @@ export class BuildInputError extends Error {
 function normalizeApprovedUrl(trimmed: string): string | null {
   if (EXTERNAL_BUILD_URL_RE.test(trimmed)) return trimmed;
   if (SCHEMELESS_EXTERNAL_BUILD_URL_RE.test(trimmed)) return `https://${trimmed}`;
+  return null;
+}
+
+/**
+ * poe.ninja / poe2.ninja 링크가 직접 임포트 가능한 /pob/<ID> 공유 경로인지 판별한다.
+ * 캐릭터·프로필·빌드 목록·경제 페이지 등은 서버 400(invalid_provider_url) 호출 전 프론트에서 안내한다.
+ */
+function classifyPoeNinjaUrl(normalizedUrl: string): PoeNinjaPathCheck | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(normalizedUrl);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  if (host !== "poe.ninja" && host !== "poe2.ninja") return null;
+
+  const pathname = parsed.pathname;
+  const segments = pathname.split("/").filter(Boolean);
+  const lower = segments.map((seg) => seg.toLowerCase());
+  const rest = lower[0] === "poe1" || lower[0] === "poe2" ? segments.slice(1) : segments;
+  const restLower = rest.map((seg) => seg.toLowerCase());
+
+  if (!pathname.includes("//") && restLower[0] === "pob") {
+    if (rest.length === 2 && restLower[1] !== "raw" && POE_NINJA_ID_RE.test(rest[1])) {
+      return { valid: true };
+    }
+    if (rest.length === 3 && restLower[1] === "raw" && POE_NINJA_ID_RE.test(rest[2])) {
+      return { valid: true };
+    }
+    if (restLower[1] === "raw" && rest.length > 3) {
+      return { valid: false, kind: "character" };
+    }
+    return { valid: false, kind: "format" };
+  }
+
+  if (restLower[0] === "profile" || (restLower[0] === "builds" && restLower.includes("character"))) {
+    return { valid: false, kind: "character" };
+  }
+  if (restLower[0] === "builds") {
+    return { valid: false, kind: "list" };
+  }
+  return { valid: false, kind: "format" };
+}
+
+function formatPoeNinjaUrlGuidance(kind: "character" | "list" | "format", uiLang: LocaleId): string {
+  const pickMsg = (ko: string, en: string, ja: string) =>
+    uiLang === "ko" ? ko : uiLang === "ja" ? ja : en;
+
+  if (kind === "character") {
+    return pickMsg(
+      "poe.ninja 캐릭터 페이지 링크는 직접 불러올 수 없습니다. 페이지 내 'Copy PoB code' 버튼으로 PoB 코드나 /pob/ 링크를 복사해 붙여넣어 주세요.",
+      "poe.ninja character page links cannot be imported directly. Click 'Copy PoB code' on that page to copy the PoB code or /pob/ link instead.",
+      "poe.ninjaのキャラクターページURLは直接読み込めません。ページ内の「Copy PoB code」ボタンからPoBコードまたは /pob/ リンクをコピーして貼り付けてください。",
+    );
+  }
+  if (kind === "list") {
+    return pickMsg(
+      "poe.ninja 빌드 목록 링크는 직접 불러올 수 없습니다. 원하는 캐릭터 페이지에서 'Copy PoB code' 버튼으로 PoB 코드나 /pob/ 링크를 복사해 붙여넣어 주세요.",
+      "poe.ninja build list links cannot be imported directly. Open a character page and click 'Copy PoB code' to copy the PoB code or /pob/ link instead.",
+      "poe.ninjaのビルド一覧URLは直接読み込めません。キャラクターページを開き、「Copy PoB code」からPoBコードまたは /pob/ リンクをコピーして貼り付けてください。",
+    );
+  }
+  return pickMsg(
+    "poe.ninja는 .../poe1/pob/<ID> 또는 .../poe2/pob/<ID> 형식의 PoB 공유 링크만 불러올 수 있습니다. 페이지 내 'Copy PoB code' 버튼으로 PoB 코드나 /pob/ 링크를 복사해 붙여넣어 주세요.",
+    "Only poe.ninja PoB share links (.../poe1/pob/<ID> or .../poe2/pob/<ID>) can be imported. Click 'Copy PoB code' on poe.ninja to copy the PoB code or /pob/ link.",
+    "poe.ninjaは .../poe1/pob/<ID> または .../poe2/pob/<ID> 形式のPoB共有リンクのみ読み込めます。ページ内の「Copy PoB code」からPoBコードまたは /pob/ リンクをコピーして貼り付けてください。",
+  );
+}
+
+/** 입력 즉시 사용자에게 선제 안내해야 할 링크 경고(예: poe.ninja 캐릭터·목록 링크)를 판별한다. */
+export function detectBuildInputWarning(
+  raw: string,
+  opts?: { isKo?: boolean; lang?: LocaleId },
+): { code: BuildInputErrorCode; message: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("<") || trimmed.startsWith("{")) return null;
+  if (extractStandaloneShareHash(trimmed)) return null;
+  const approvedUrl = normalizeApprovedUrl(trimmed);
+  if (!approvedUrl) return null;
+  const poeNinja = classifyPoeNinjaUrl(approvedUrl);
+  if (poeNinja && !poeNinja.valid) {
+    const uiLang: LocaleId = opts?.lang ?? (opts?.isKo === false ? "en" : "ko");
+    return {
+      code: "invalid_poe_ninja_url",
+      message: formatPoeNinjaUrlGuidance(poeNinja.kind, uiLang),
+    };
+  }
   return null;
 }
 
@@ -61,7 +156,12 @@ export function detectBuildInputKind(raw: string): BuildInputKind {
   if (trimmed.startsWith("<")) return "xml";
   if (trimmed.startsWith("{")) return "build";
   if (extractStandaloneShareHash(trimmed)) return "share-url";
-  if (normalizeApprovedUrl(trimmed)) return "url";
+  const approvedUrl = normalizeApprovedUrl(trimmed);
+  if (approvedUrl) {
+    const poeNinja = classifyPoeNinjaUrl(approvedUrl);
+    if (poeNinja && !poeNinja.valid) return "invalid-url";
+    return "url";
+  }
   return "code";
 }
 
@@ -73,7 +173,11 @@ export function detectExternalUrlBadge(raw: string): string {
   if (!m) return "URL";
   const host = m[1].toLowerCase();
   if (host === "maxroll.gg") return "Maxroll";
-  if (host === "poe.ninja" || host === "poe2.ninja") return "poe.ninja";
+  if (host === "poe.ninja" || host === "poe2.ninja") {
+    const approvedUrl = normalizeApprovedUrl(trimmed);
+    const poeNinja = approvedUrl ? classifyPoeNinjaUrl(approvedUrl) : null;
+    return poeNinja?.valid ? "poe.ninja" : "";
+  }
   if (host === "pobb.in") return "pobb.in";
   if (host === "pob.codes") return "pob.codes";
   if (host === "poe2db.tw" || host === "poedb.tw") return host;
@@ -148,6 +252,13 @@ export function resolveBuildImportPayload(
   }
   const approvedUrl = normalizeApprovedUrl(trimmed);
   if (approvedUrl) {
+    const poeNinja = classifyPoeNinjaUrl(approvedUrl);
+    if (poeNinja && !poeNinja.valid) {
+      throw new BuildInputError(
+        "invalid_poe_ninja_url",
+        formatPoeNinjaUrlGuidance(poeNinja.kind, uiLang),
+      );
+    }
     return { url: approvedUrl, game, ...(name ? { name } : {}) };
   }
   if (ANY_HTTP_URL_RE.test(trimmed)) {

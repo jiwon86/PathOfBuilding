@@ -117,7 +117,7 @@ _PATH_GAME_RE = re.compile(
     r"^/api/(?:db|games|i18n|economy|item-assets|tree-assets)/(poe1|poe2)(?:/|$)"
 )
 _PATH_SID_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{4,80})(?:/|$)")
-_PROBE_PATHS = frozenset({"/api/models", "/api/pricing"})
+_PROBE_PATHS = frozenset({"/api/models", "/api/pricing", "/api/gql", "/api/graphql"})
 _Address = IPv4Address | IPv6Address
 _Network = IPv4Network | IPv6Network
 

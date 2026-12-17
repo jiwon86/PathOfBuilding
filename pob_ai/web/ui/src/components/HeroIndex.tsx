@@ -5,6 +5,7 @@ import React, {
 } from "react";
 import { lazyWithRecovery } from "../lazyWithRecovery";
 import {
+  AlertCircle,
   ArrowRight,
   Clock,
   Cloud,
@@ -22,6 +23,7 @@ import { DOWNLOAD_ROUTE_PATH, isRunningInDesktopApp } from "../desktopApp";
 import {
   BUILD_FILE_ACCEPT,
   detectBuildInputKind,
+  detectBuildInputWarning,
   detectExternalUrlBadge,
   multilineBuildPaste,
   resolveBuildImportPayload,
@@ -161,6 +163,10 @@ export const HeroIndex: React.FC<Props> = ({
   const highlightRafRef = useRef<number | null>(null);
 
   const detected = useMemo(() => detectBuildInputKind(query), [query]);
+  const inputWarning = useMemo(
+    () => detectBuildInputWarning(query, { isKo, lang }),
+    [query, isKo, lang],
+  );
   const busy = loadingMode !== null;
 
   const sortedPoe1Classes = useMemo(
@@ -337,7 +343,13 @@ export const HeroIndex: React.FC<Props> = ({
         <AstrolabeErrorBoundary>
           <Suspense fallback={<AstrolabeNebulaBackdrop />}>
             <PoeAstrolabeCanvas
-              detectedKind={detected === "build" ? "xml" : detected}
+              detectedKind={
+                detected === "build"
+                  ? "xml"
+                  : detected === "invalid-url"
+                    ? "empty"
+                    : detected
+              }
               isFocused={omniboxFocused}
               isDragging={dragging}
               isBusy={busy}
@@ -371,7 +383,9 @@ export const HeroIndex: React.FC<Props> = ({
         <form className="omnibox-wrap" onSubmit={handleFormSubmit}>
           <div className={`omnibox ${busy ? "is-busy" : ""}`}>
             <div className="omnibox-icon" aria-hidden="true">
-              {detected === "url" || detected === "share-url" ? (
+              {detected === "invalid-url" ? (
+                <AlertCircle size={17} color="#e59c45" />
+              ) : detected === "url" || detected === "share-url" ? (
                 <Link2 size={17} color="#8888ff" />
               ) : detected === "xml" ? (
                 <FileCode2 size={17} color="#c8a567" />
@@ -406,7 +420,7 @@ export const HeroIndex: React.FC<Props> = ({
               onBlur={() => setOmniboxFocused(false)}
               placeholder={tKey(
                 "hero.placeholder",
-                "Paste PoB code, pobb.in / Maxroll / poe.ninja URL, XML, or .build JSON (PoE1/2)",
+                "Paste PoB code, pobb.in / Maxroll / poe.ninja (/pob/) URL, XML, or .build JSON (PoE1/2)",
               )}
               aria-label={tKey(
                 "hero.inputAria",
@@ -414,7 +428,7 @@ export const HeroIndex: React.FC<Props> = ({
               )}
             />
 
-            {detected !== "empty" && (
+            {detected !== "empty" && detected !== "invalid-url" && (
               <span
                 className={`omnibox-kind kind-${detected === "share-url" ? "url" : detected === "build" ? "xml" : detected}`}
               >
@@ -617,7 +631,11 @@ export const HeroIndex: React.FC<Props> = ({
             </div>
           )}
 
-          {error && <div className="error-banner" style={{ marginTop: 12 }}>{error}</div>}
+          {(error || inputWarning) && (
+            <div className="error-banner" role="alert" style={{ marginTop: 12 }}>
+              {error ?? inputWarning?.message}
+            </div>
+          )}
 
           {/* 로그인 계정에 저장된 빌드 1클릭 이어쓰기 스트립 */}
           {auth?.user && accountBuilds.length > 0 && onOpenAccountBuild && (
@@ -753,7 +771,7 @@ export const HeroIndex: React.FC<Props> = ({
         <span>
           {tKey(
             "hero.footerEngine",
-            "Powered by native Path of Building 1 & 2 engines · Auto-detects Share Code / XML / .build / pobb.in / Maxroll / poe.ninja",
+            "Powered by native Path of Building 1 & 2 engines · Auto-detects Share Code / XML / .build / pobb.in / Maxroll / poe.ninja (/pob/)",
           )}
         </span>
         {onOpenFeedback && (

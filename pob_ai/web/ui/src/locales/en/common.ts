@@ -32,7 +32,7 @@ export const EN_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.attachFile": "Attach .xml / .txt / .build",
   "hero.newPoe1Build": "New PoE 1 Build",
   "hero.newPoe2Build": "New PoE 2 Build",
-  "hero.placeholder": "Paste PoB code, pobb.in / Maxroll / poe.ninja URL, XML, or .build JSON (PoE1/2)",
+  "hero.placeholder": "Paste PoB code, pobb.in / Maxroll / poe.ninja (/pob/) URL, XML, or .build JSON (PoE1/2)",
   "hero.clearInput": "Clear input",
   "hero.recentBuilds": "Recent Builds",
   "hero.myBuilds": "My Saved Builds",
@@ -55,7 +55,7 @@ export const EN_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.resumeBuild": "Resume {name}",
   "hero.recentHint": "Click to resume session or restore from local backup",
   "hero.engineVersionsAria": "Path of Building Engine Versions",
-  "hero.footerEngine": "Powered by native Path of Building 1 & 2 engines · Auto-detects Share Code / XML / .build / pobb.in / Maxroll / poe.ninja",
+  "hero.footerEngine": "Powered by native Path of Building 1 & 2 engines · Auto-detects Share Code / XML / .build / pobb.in / Maxroll / poe.ninja (/pob/)",
   "hero.privacy": "Privacy Policy",
   "hero.terms": "Terms",
   "hero.dropTitle": "Drop your PoB .xml / .txt / .build file here",
@@ -298,7 +298,7 @@ export const EN_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "import.codePlaceholder": "Paste PoB share code (eNr...), raw XML, or PoE 2 .build JSON here...",
   "import.emptyCodeError": "Paste a PoB share code, XML, or .build JSON.",
   "import.emptyUrlError":
-    "Enter a pobb.in, Maxroll (/poe2/pob), poe.ninja, pob.codes, or share URL.",
+    "Enter a pobb.in, Maxroll (/poe2/pob), poe.ninja (/pob/), pob.codes, or share URL.",
   "import.dropzoneTitle": "Drag & drop or click to choose a PoB .xml, .txt, or .build file",
   "import.dropzoneHint":
     "Automatically detects PoE 1 (<PathOfBuilding>), PoE 2 (<PathOfBuilding2>), and PoE 2 in-game .build JSON.",

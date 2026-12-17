@@ -32,7 +32,7 @@ export const JA_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.attachFile": ".xml / .txt / .build を添付",
   "hero.newPoe1Build": "PoE 1 新規ビルド",
   "hero.newPoe2Build": "PoE 2 新規ビルド",
-  "hero.placeholder": "PoB共有コード・pobb.in / Maxroll / poe.ninja URL・XML・.buildを貼り付け (PoE1/2)",
+  "hero.placeholder": "PoB共有コード・pobb.in / Maxroll / poe.ninja(/pob/) URL・XML・.buildを貼り付け (PoE1/2)",
   "hero.clearInput": "入力をクリア",
   "hero.recentBuilds": "最近のビルド",
   "hero.myBuilds": "保存済みビルド",
@@ -55,7 +55,7 @@ export const JA_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.resumeBuild": "{name} を開く",
   "hero.recentHint": "クリックすると前回のセッションまたはローカルバックアップから再開します",
   "hero.engineVersionsAria": "Path of Building エンジンバージョン",
-  "hero.footerEngine": "ネイティブPath of Building 1・2計算エンジン搭載 · 共有コード / XML / .build / pobb.in・Maxroll・poe.ninja自動判定",
+  "hero.footerEngine": "ネイティブPath of Building 1・2計算エンジン搭載 · 共有コード / XML / .build / pobb.in・Maxroll・poe.ninja(/pob/)自動判定",
   "hero.privacy": "プライバシーポリシー",
   "hero.terms": "利用規約",
   "hero.dropTitle": "ここにPoB .xml / .txt / .build ファイルをドロップしてください",
@@ -301,7 +301,7 @@ export const JA_COMMON_MESSAGES: Readonly<Record<string, string>> = {
     "PoB共有コード（eNr...）・XML・PoE 2ゲーム内.build JSONをここに貼り付けてください...",
   "import.emptyCodeError": "PoB共有コード・XML・.build JSONを貼り付けてください。",
   "import.emptyUrlError":
-    "pobb.in・Maxroll(/poe2/pob)・poe.ninja・pob.codesなどの共有URLを入力してください。",
+    "pobb.in・Maxroll(/poe2/pob)・poe.ninja(/pob/)・pob.codesなどの共有URLを入力してください。",
   "import.dropzoneTitle":
     "ここにPoB .xml・.txt・ゲーム内.buildファイルをドラッグ＆ドロップ、またはクリックして選択",
   "import.dropzoneHint":

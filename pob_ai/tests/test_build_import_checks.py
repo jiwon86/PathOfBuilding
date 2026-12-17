@@ -52,10 +52,30 @@ def test_counts_only_items_whose_lines_were_joined() -> None:
     stripped = intact.replace("\n", "")
     assert count_flattened_items(stripped) == (2, 2)
 
-    # 한 아이템만 손상돼도 센다. "Rarity:"로 시작하지 않는 한 줄 텍스트(베이스 이름만)는 PoB가 읽으므로 세지 않는다.
+    # 한 아이템만 손상돼도 센다. 베이스 이름만 있는 한 줄 텍스트는 PoB가 읽으므로 세지 않는다.
     mixed = _build_xml(_single_line_input(_HELMET), _RING, "Iron Ring")
     assert count_flattened_items(mixed) == (1, 3)
     assert count_flattened_items("<PathOfBuilding2><Build/></PathOfBuilding2>") == (0, 0)
+
+
+def test_single_line_item_class_headers_with_or_without_rarity_are_refused() -> None:
+    ring = "Item Class: Rings\r\nRarity: Normal\r\nIron Ring"
+    intact = _build_xml(ring, _HELMET, "Iron Ring")
+    assert count_flattened_items(intact) == (0, 3)
+    ensure_item_lines_intact(intact)
+
+    mixed = _build_xml(
+        _single_line_input(ring),
+        ring.replace("\r\n", ""),
+        "Item Class: Gloves",
+        _HELMET,
+        "Iron Ring",
+    )
+    assert count_flattened_items(mixed) == (3, 5)
+    with pytest.raises(WebInputError) as caught:
+        ensure_item_lines_intact(mixed)
+    assert caught.value.code == FLATTENED_ITEMS_CODE
+    assert "아이템 5개 중 3개" in caught.value.public_message
 
 
 def test_flattened_items_raise_a_400_input_error_with_counts() -> None:

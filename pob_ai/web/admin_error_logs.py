@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
 import json
@@ -754,43 +755,216 @@ def _dropped_item_excerpt(raw_text: str) -> str:
     return " | ".join(lines[:12])[:600]
 
 
-def _parse_xml_items_summary(
-    xml_text: str | None,
-) -> tuple[int, dict[str, str], bool, bool]:
-    """XML에서 전체 아이템 수, 활성 ItemSet의 슬롯별 아이템 헤더, 캐릭터 가져오기 여부, 파싱 성공 여부를 추출한다."""
+@dataclass(frozen=True)
+class _XmlItemsSummary:
+    """XML에서 파싱한 아이템 목록·슬롯·주얼 소켓 위치 요약."""
+
+    count: int
+    item_map: dict[str, str]
+    item_sigs: dict[str, tuple[str, ...]]
+    slot_headers: dict[str, str]
+    slot_item_ids: dict[str, str]
+    active_jewel_headers: dict[str, str]
+    active_jewel_ids: dict[str, str]
+    item_locations: dict[str, str]
+    has_uid: bool
+    parsed_ok: bool
+
+
+_EMPTY_XML_SUMMARY = _XmlItemsSummary(
+    count=0,
+    item_map={},
+    item_sigs={},
+    slot_headers={},
+    slot_item_ids={},
+    active_jewel_headers={},
+    active_jewel_ids={},
+    item_locations={},
+    has_uid=False,
+    parsed_ok=False,
+)
+
+
+def _item_signature(raw_text: str) -> tuple[str, ...]:
+    """아이템 ID 재번호와 무관하게 동일 아이템을 대조하기 위한 앞 3줄 서명을 만든다."""
+    lines = [
+        " ".join(line.strip().lower().split())
+        for line in raw_text.splitlines()
+        if line.strip() and not line.strip().startswith("Unique ID:")
+    ]
+    return tuple(lines[:3])
+
+
+def _parse_xml_items_summary(xml_text: str | None) -> _XmlItemsSummary:
+    """XML에서 전체 아이템 수, 활성 슬롯·패시브 트리 주얼·비활성 세트 위치 및 파싱 성공 여부를 추출한다."""
     if not isinstance(xml_text, str) or not xml_text.strip():
-        return 0, {}, False, False
+        return _EMPTY_XML_SUMMARY
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return 0, {}, False, False
+        return _EMPTY_XML_SUMMARY
     items_el = root.find("Items")
     if items_el is None:
-        return 0, {}, False, False
+        return _EMPTY_XML_SUMMARY
     all_items = items_el.findall("Item")
     has_uid = any("Unique ID:" in (it.text or "") for it in all_items)
-    item_map = {
-        str(it.attrib.get("id")): _dropped_item_excerpt(it.text or "")
-        for it in all_items
-        if it.attrib.get("id")
-    }
+    item_map: dict[str, str] = {}
+    item_sigs: dict[str, tuple[str, ...]] = {}
+    for it in all_items:
+        iid = it.attrib.get("id")
+        if iid:
+            key = str(iid)
+            raw_text = it.text or ""
+            item_map[key] = _dropped_item_excerpt(raw_text)
+            item_sigs[key] = _item_signature(raw_text)
+
     active_set_id = items_el.attrib.get("activeItemSet") or "1"
+    item_sets = items_el.findall("ItemSet")
     active_set = next(
-        (
-            iset
-            for iset in items_el.findall("ItemSet")
-            if iset.attrib.get("id") == active_set_id
-        ),
+        (iset for iset in item_sets if iset.attrib.get("id") == active_set_id),
         items_el.find("ItemSet"),
     )
     slot_headers: dict[str, str] = {}
-    if active_set is not None:
-        for sl in active_set.findall("Slot"):
+    slot_item_ids: dict[str, str] = {}
+    item_locations: dict[str, str] = {}
+
+    active_slot_elements = (
+        active_set.findall("Slot") if active_set is not None else items_el.findall("Slot")
+    )
+    for sl in active_slot_elements:
+        sname = sl.attrib.get("name", "")
+        iid = sl.attrib.get("itemId", "0")
+        if sname and iid and iid != "0" and iid in item_map:
+            slot_headers[sname] = item_map[iid]
+            slot_item_ids[sname] = iid
+            item_locations.setdefault(iid, sname)
+
+    # 패시브 트리 주얼 소켓(<Tree><Spec><Sockets><Socket>) 위치 추적
+    active_jewel_headers: dict[str, str] = {}
+    active_jewel_ids: dict[str, str] = {}
+    tree_el = root.find("Tree")
+    if tree_el is not None:
+        specs = tree_el.findall("Spec")
+        try:
+            active_spec_idx = int(tree_el.attrib.get("activeSpec") or "1")
+        except ValueError:
+            active_spec_idx = 1
+        # 활성 Spec을 먼저 기록해 활성 주얼 위치가 우선 표시되도록 한다.
+        ordered_specs = [
+            (idx, spec)
+            for idx, spec in enumerate(specs, start=1)
+            if idx == active_spec_idx
+        ] + [
+            (idx, spec)
+            for idx, spec in enumerate(specs, start=1)
+            if idx != active_spec_idx
+        ]
+        for idx, spec in ordered_specs:
+            sockets_el = spec.find("Sockets")
+            if sockets_el is None:
+                continue
+            for sock in sockets_el.findall("Socket"):
+                node_id = sock.attrib.get("nodeId", "")
+                iid = sock.attrib.get("itemId", "0")
+                if not node_id or not iid or iid == "0" or iid not in item_map:
+                    continue
+                if idx == active_spec_idx:
+                    label = f"Jewel {node_id}"
+                    active_jewel_headers[label] = item_map[iid]
+                    active_jewel_ids[label] = iid
+                    item_locations.setdefault(iid, label)
+                else:
+                    item_locations.setdefault(iid, f"Spec {idx} Jewel {node_id}")
+
+    # 비활성 ItemSet의 슬롯 및 미장착 아이템 위치 추적
+    for iset in item_sets:
+        if iset is active_set:
+            continue
+        set_id = iset.attrib.get("id") or "?"
+        for sl in iset.findall("Slot"):
             sname = sl.attrib.get("name", "")
             iid = sl.attrib.get("itemId", "0")
             if sname and iid and iid != "0" and iid in item_map:
-                slot_headers[sname] = item_map[iid]
-    return len(all_items), slot_headers, has_uid, True
+                item_locations.setdefault(iid, f"ItemSet {set_id}:{sname}")
+
+    for iid in item_map:
+        item_locations.setdefault(iid, "Unequipped")
+
+    return _XmlItemsSummary(
+        count=len(all_items),
+        item_map=item_map,
+        item_sigs=item_sigs,
+        slot_headers=slot_headers,
+        slot_item_ids=slot_item_ids,
+        active_jewel_headers=active_jewel_headers,
+        active_jewel_ids=active_jewel_ids,
+        item_locations=item_locations,
+        has_uid=has_uid,
+        parsed_ok=True,
+    )
+
+
+_UNRESOLVED_RUNE_WARNING_RE = re.compile(
+    r"^(.+?)\s+has an unknown rune base\. The item is saved but excluded from calculations\.$"
+)
+
+
+def _extract_unresolved_rune_slots(state: Mapping[str, Any]) -> set[str]:
+    """poe2_unresolved_items가 XML에 보존한 미인식 룬 베이스 슬롯명을 경고 목록에서 추출한다."""
+    warnings = state.get("warnings")
+    lines: list[str] = []
+    if isinstance(warnings, Mapping):
+        for bucket in ("blocking", "advice"):
+            vals = warnings.get(bucket)
+            if isinstance(vals, list):
+                lines.extend(v for v in vals if isinstance(v, str))
+    elif isinstance(warnings, list):
+        lines.extend(v for v in warnings if isinstance(v, str))
+    slots: set[str] = set()
+    for line in lines:
+        matched = _UNRESOLVED_RUNE_WARNING_RE.match(line.strip())
+        if matched:
+            slots.add(matched.group(1))
+    return slots
+
+
+def _find_unaccounted_dropped_ids(
+    raw: _XmlItemsSummary,
+    saved: _XmlItemsSummary,
+    accounted_raw_ids: set[str],
+) -> list[str]:
+    """원본 XML에는 있었으나 저장 XML에서 사라진 아이템 ID를 주얼·비활성 세트·미장착 포함해 찾는다."""
+    saved_sig_counts: Counter[tuple[str, ...]] = Counter(saved.item_sigs.values())
+    matched_raw_ids: set[str] = set()
+
+    # 1차: 동일 ID이면서 서명도 같은 생존 아이템을 먼저 차감한다.
+    for iid, sig in raw.item_sigs.items():
+        if iid in saved.item_sigs and saved.item_sigs[iid] == sig and saved_sig_counts[sig] > 0:
+            saved_sig_counts[sig] -= 1
+            matched_raw_ids.add(iid)
+
+    # 2차: ID가 재번호된 생존 아이템을 서명 멀티셋으로 차감하고, 남는 항목을 누락으로 판별한다.
+    missing_ids: list[str] = []
+    for iid, sig in raw.item_sigs.items():
+        if iid in matched_raw_ids:
+            continue
+        if saved_sig_counts[sig] > 0:
+            saved_sig_counts[sig] -= 1
+            matched_raw_ids.add(iid)
+        elif iid not in accounted_raw_ids:
+            missing_ids.append(iid)
+
+    # 3차 보강: PoB 저장 과정에서 텍스트가 정규화되어 서명이 달라졌으나 총 개수가 줄어든 경우 ID 차집합으로 보충한다.
+    needed = max(0, (raw.count - saved.count) - len(accounted_raw_ids))
+    if len(missing_ids) < needed:
+        seen = set(missing_ids) | accounted_raw_ids
+        for iid in raw.item_map:
+            if iid not in seen and iid not in saved.item_map:
+                missing_ids.append(iid)
+                seen.add(iid)
+                if len(missing_ids) >= needed:
+                    break
+    return missing_ids
 
 
 def _extract_skill_groups(state: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -817,7 +991,116 @@ def _format_slot_item_label(item: Mapping[str, Any] | None) -> str | None:
     return label
 
 
-_MAIN_HAND_SLOT_BY_SET = {1: "Weapon 1", 2: "Weapon 1 Swap", 3: "Weapon 1 Set 3"}
+MAIN_HAND_SLOT_BY_SET = {1: "Weapon 1", 2: "Weapon 1 Swap", 3: "Weapon 1 Set 3"}
+OFF_HAND_SLOT_BY_SET = {1: "Weapon 2", 2: "Weapon 2 Swap", 3: "Weapon 2 Set 3"}
+_MAIN_HAND_SLOT_BY_SET = MAIN_HAND_SLOT_BY_SET
+_ALL_WEAPON_SLOTS = (
+    "Weapon 1",
+    "Weapon 2",
+    "Weapon 1 Swap",
+    "Weapon 2 Swap",
+    "Weapon 1 Set 3",
+    "Weapon 2 Set 3",
+)
+
+
+def resolve_calculation_weapon_set(summary_map: Mapping[str, Any] | None) -> int:
+    """빌드 요약에서 주 스킬 계산에 실제 쓰이는 무기 세트 번호(1~3)를 안전하게 추출한다."""
+    if not isinstance(summary_map, Mapping):
+        return 1
+    for key in ("calculationWeaponSet", "activeWeaponSet"):
+        val = summary_map.get(key)
+        if type(val) is int and val in MAIN_HAND_SLOT_BY_SET:
+            return val
+    return 1
+
+
+def main_hand_slot_for_weapon_set(weapon_set: Any) -> str:
+    """무기 세트 번호(1~3)에 대응하는 주무기 슬롯명을 반환한다."""
+    if type(weapon_set) is int and weapon_set in MAIN_HAND_SLOT_BY_SET:
+        return MAIN_HAND_SLOT_BY_SET[weapon_set]
+    return "Weapon 1"
+
+
+def off_hand_slot_for_weapon_set(weapon_set: Any) -> str:
+    """무기 세트 번호(1~3)에 대응하는 보조무기 슬롯명을 반환한다."""
+    if type(weapon_set) is int and weapon_set in OFF_HAND_SLOT_BY_SET:
+        return OFF_HAND_SLOT_BY_SET[weapon_set]
+    return "Weapon 2"
+
+
+def _analyze_weapon_slots(
+    state: Mapping[str, Any],
+    slot_items: Mapping[str, Mapping[str, Any] | None],
+    summary_map: Mapping[str, Any],
+) -> dict[str, Any]:
+    """계산 무기 세트 기준으로 주무기·보조무기·타 세트 무기·주무기 소켓 스킬을 일관되게 분석한다."""
+    calc_weapon_set = resolve_calculation_weapon_set(summary_map)
+    calc_main_hand = main_hand_slot_for_weapon_set(calc_weapon_set)
+    calc_off_hand = off_hand_slot_for_weapon_set(calc_weapon_set)
+
+    main_skill_state = state.get("mainSkill")
+    main_skill_name = (
+        str(main_skill_state.get("name") or "").strip()
+        if isinstance(main_skill_state, Mapping)
+        else ""
+    )
+    main_skill_disabled = (
+        isinstance(main_skill_state, Mapping)
+        and main_skill_state.get("disabled") is True
+    )
+
+    offhand_label = _format_slot_item_label(slot_items.get(calc_off_hand))
+    other_weapons = {
+        sname: _format_slot_item_label(slot_items.get(sname))
+        for sname in _ALL_WEAPON_SLOTS
+        if sname not in (calc_main_hand, calc_off_hand)
+        and slot_items.get(sname) is not None
+    }
+
+    weapon1_skills: list[str] = []
+    for group in _extract_skill_groups(state):
+        if group.get("slot") != calc_main_hand or group.get("enabled") is False:
+            continue
+        gems = group.get("gems")
+        if not isinstance(gems, list):
+            continue
+        names = [
+            str(g.get("name"))
+            for g in gems
+            if isinstance(g, Mapping) and g.get("name")
+        ]
+        if not names:
+            continue
+        # PoB2가 비무장·보조무기 조합에서 자동 생성하는 단독 기본 공격(예: Dagger Stab)은
+        # 실제 주 스킬·보조 젬 연결·FullDPS 포함이 아닌 경우 주무기 스킬 누락 근거에서 제외한다.
+        if (
+            group.get("source") == "Default Attack"
+            and len(gems) <= 1
+            and not group.get("includeInFullDPS")
+            and (not main_skill_name or main_skill_name not in names)
+        ):
+            continue
+        weapon1_skills.append(", ".join(names[:3]))
+
+    # 주 스킬이 실제로 계산되는 무기 세트의 주무기가 차 있으면 Weapon 1(I 세트)이 비어도 누락으로 보지 않는다.
+    if calc_main_hand in slot_items:
+        calc_main_empty = slot_items[calc_main_hand] is None and (
+            calc_main_hand == "Weapon 1" or slot_items.get("Weapon 1") is None
+        )
+    else:
+        calc_main_empty = "Weapon 1" in slot_items and slot_items["Weapon 1"] is None
+
+    return {
+        "calc_weapon_set": calc_weapon_set,
+        "calc_main_hand": calc_main_hand,
+        "calc_off_hand": calc_off_hand,
+        "calc_main_empty": calc_main_empty,
+        "offhand_label": offhand_label,
+        "other_weapons": other_weapons,
+        "weapon1_skills": weapon1_skills,
+        "main_skill_disabled": main_skill_disabled,
+    }
 
 
 def detect_import_anomalies(
@@ -844,13 +1127,9 @@ def detect_import_anomalies(
         if item_map is not None and slot.get("kind") != "jewel":
             equipped_count += 1
 
-    raw_count, raw_slot_headers, raw_has_uid, raw_parsed_ok = _parse_xml_items_summary(
-        raw_xml
-    )
-    saved_count, _, saved_has_uid, saved_parsed_ok = _parse_xml_items_summary(
-        saved_xml
-    )
-    from_char_import = raw_has_uid or saved_has_uid
+    raw_summary = _parse_xml_items_summary(raw_xml)
+    saved_summary = _parse_xml_items_summary(saved_xml)
+    from_char_import = raw_summary.has_uid or saved_summary.has_uid
 
     summary = state.get("summary")
     summary_map = summary if isinstance(summary, Mapping) else {}
@@ -858,96 +1137,128 @@ def detect_import_anomalies(
     asc_name = str(summary_map.get("ascendClassName") or "None")
     level = summary_map.get("level")
 
-    # 주 스킬이 실제로 계산되는 무기 세트. 그 세트의 주무기 칸이 차 있으면 Weapon 1(I 세트)이 비어도 손실이 아니다.
-    calc_weapon_set = summary_map.get("calculationWeaponSet") or summary_map.get("activeWeaponSet") or 1
-    calc_main_hand = _MAIN_HAND_SLOT_BY_SET.get(calc_weapon_set, "Weapon 1")
-    main_skill_state = state.get("mainSkill")
-    main_skill_disabled = (
-        isinstance(main_skill_state, Mapping) and main_skill_state.get("disabled") is True
-    )
-    weapon2_label = _format_slot_item_label(slot_items.get("Weapon 2"))
-    other_weapons = {
-        sname: _format_slot_item_label(slot_items.get(sname))
-        for sname in ("Weapon 1 Swap", "Weapon 2 Swap", "Weapon 1 Set 3", "Weapon 2 Set 3")
-        if slot_items.get(sname) is not None
-    }
-    weapon1_skills: list[str] = []
-    for group in _extract_skill_groups(state):
-        if group.get("slot") == "Weapon 1" and group.get("enabled") is not False:
-            gems = group.get("gems")
-            if isinstance(gems, list):
-                names = [
-                    str(g.get("name"))
-                    for g in gems
-                    if isinstance(g, Mapping) and g.get("name")
-                ]
-                if names:
-                    weapon1_skills.append(", ".join(names[:3]))
+    weapon_info = _analyze_weapon_slots(state, slot_items, summary_map)
+    calc_weapon_set = weapon_info["calc_weapon_set"]
+    calc_main_hand = weapon_info["calc_main_hand"]
+    calc_main_empty = weapon_info["calc_main_empty"]
+    main_skill_disabled = weapon_info["main_skill_disabled"]
+    weapon2_label = weapon_info["offhand_label"]
+    other_weapons = weapon_info["other_weapons"]
+    weapon1_skills = weapon_info["weapon1_skills"]
 
     anomalies: list[dict[str, Any]] = []
 
-    # 1) 원본 XML에 존재하던 슬롯 아이템 또는 아이템 개수가 로드 과정에서 드랍된 경우
+    # 1) 원본 XML에 존재하던 슬롯·주얼·비활성 세트 아이템이 로드 과정에서 누락되거나 XML에만 보존된 경우
     # saved_xml이 없거나 파싱 불가한 경우(0건 환산)에는 개수 비교로 오탐하지 않는다.
-    dropped_items: list[dict[str, str]] = []
-    for sname, header in raw_slot_headers.items():
+    unresolved_rune_slots = _extract_unresolved_rune_slots(state)
+    permanent_dropped: list[dict[str, Any]] = []
+    preserved_dropped: list[dict[str, Any]] = []
+    accounted_raw_ids: set[str] = set()
+
+    for sname, header in raw_summary.slot_headers.items():
         if sname in slot_items and slot_items[sname] is None:
-            dropped_items.append({"slot": sname, "item": header})
+            iid = raw_summary.slot_item_ids.get(sname)
+            if iid:
+                accounted_raw_ids.add(iid)
+            # poe2_unresolved_items가 XML에 원본 아이템과 슬롯 연결을 보존한 경우 영구 유실과 구분한다.
+            is_preserved = (sname in unresolved_rune_slots) or (
+                saved_summary.parsed_ok and sname in saved_summary.slot_headers
+            )
+            if is_preserved:
+                preserved_dropped.append(
+                    {"slot": sname, "item": header, "preservedInXml": True}
+                )
+            else:
+                permanent_dropped.append({"slot": sname, "item": header})
+
+    for jname, header in raw_summary.active_jewel_headers.items():
+        if jname in slot_items and slot_items[jname] is None:
+            iid = raw_summary.active_jewel_ids.get(jname)
+            if iid:
+                accounted_raw_ids.add(iid)
+            permanent_dropped.append({"slot": jname, "item": header})
+
     count_dropped = (
-        raw_parsed_ok and saved_parsed_ok and raw_count > 0 and saved_count < raw_count
+        raw_summary.parsed_ok
+        and saved_summary.parsed_ok
+        and raw_summary.count > 0
+        and saved_summary.count < raw_summary.count
     )
+    if count_dropped:
+        for iid in _find_unaccounted_dropped_ids(
+            raw_summary, saved_summary, accounted_raw_ids
+        ):
+            permanent_dropped.append(
+                {
+                    "slot": raw_summary.item_locations.get(iid, f"Item #{iid}"),
+                    "item": raw_summary.item_map[iid],
+                }
+            )
+
+    dropped_items = permanent_dropped + preserved_dropped
     if dropped_items or count_dropped:
-        drop_n = (
-            max(len(dropped_items), raw_count - saved_count)
-            if count_dropped
-            else len(dropped_items)
+        preserved_only = (
+            bool(preserved_dropped) and not permanent_dropped and not count_dropped
         )
+        permanent_drop_n = (
+            max(len(permanent_dropped), raw_summary.count - saved_summary.count)
+            if count_dropped
+            else len(permanent_dropped)
+        )
+        if preserved_only:
+            drop_msg = (
+                f"XML 로드 중 아이템 {len(preserved_dropped)}개 계산 미적용(XML 보존)"
+                + f" ({', '.join(d['slot'] for d in preserved_dropped[:3])})"
+            )
+        else:
+            drop_msg = (
+                f"XML 로드 중 아이템 {permanent_drop_n}개 누락/미인식"
+                + (
+                    f" ({', '.join(d['slot'] for d in dropped_items[:3])})"
+                    if dropped_items
+                    else ""
+                )
+            )
         anomalies.append(
             {
                 "code": "xml_item_dropped",
-                "message": (
-                    f"XML 로드 중 아이템 {drop_n}개 누락/미인식"
-                    + (
-                        f" ({', '.join(d['slot'] for d in dropped_items[:3])})"
-                        if dropped_items
-                        else ""
-                    )
-                ),
+                "message": drop_msg,
                 "detail": {
                     "className": class_name,
                     "ascendancy": asc_name,
                     "level": level,
-                    "rawItemCount": raw_count,
-                    "savedItemCount": saved_count if saved_parsed_ok else None,
+                    "rawItemCount": raw_summary.count,
+                    "savedItemCount": (
+                        saved_summary.count if saved_summary.parsed_ok else None
+                    ),
                     "droppedItems": dropped_items[:6],
+                    "preservedInXml": preserved_only,
+                    "preservedCount": len(preserved_dropped),
+                    "permanentlyDroppedCount": permanent_drop_n,
                     "fromCharImport": from_char_import,
                     "sourceProvider": source_provider,
                 },
             }
         )
 
-    # 2) 장비 5개 이상 보유 빌드에서 계산에 쓰는 세트의 주무기와 Weapon 1이 함께 비어 있는 경우
-    if (
-        equipped_count >= 5
-        and "Weapon 1" in slot_items
-        and slot_items["Weapon 1"] is None
-        and slot_items.get(calc_main_hand) is None
-    ):
+    # 2) 장비 5개 이상 보유 빌드에서 계산에 쓰는 세트의 주무기가 비어 있는 경우
+    if equipped_count >= 5 and calc_main_empty:
         if weapon1_skills:
             w1_code = "weapon1_missing_with_skill"
             w1_msg = (
-                f"주무기(Weapon 1) 누락 — 스킬({weapon1_skills[0]})은 존재 "
+                f"주무기({calc_main_hand}) 누락 — 스킬({weapon1_skills[0]})은 존재 "
                 f"[{class_name}/{asc_name}]"
             )
         elif weapon2_label:
             w1_code = "weapon1_missing_with_offhand"
             w1_msg = (
-                f"주무기(Weapon 1) 누락 — 보조무기({weapon2_label})만 장착 "
+                f"주무기({calc_main_hand}) 누락 — 보조무기({weapon2_label})만 장착 "
                 f"[{class_name}/{asc_name}]"
             )
         else:
             w1_code = "weapon1_missing_all_empty"
             w1_msg = (
-                f"주무기(Weapon 1) 누락 — 장비 {equipped_count}칸 장착 중 주무기 비어 있음 "
+                f"주무기({calc_main_hand}) 누락 — 장비 {equipped_count}칸 장착 중 주무기 비어 있음 "
                 f"[{class_name}/{asc_name}]"
             )
         anomalies.append(
@@ -991,7 +1302,7 @@ def detect_import_anomalies(
                     "level": level,
                     "skillName": sk_name,
                     "disableReason": reason,
-                    "weapon1Empty": slot_items.get("Weapon 1") is None,
+                    "weapon1Empty": calc_main_empty,
                     "fromCharImport": from_char_import,
                     "sourceProvider": source_provider,
                 },
@@ -1187,31 +1498,13 @@ def audit_session_rows_for_anomalies(
         class_totals[class_key] += 1
 
         anomaly_codes: list[str] = []
-        weapon2_label = _format_slot_item_label(slot_items.get("Weapon 2"))
-        other_weapons = {
-            sname: _format_slot_item_label(slot_items.get(sname))
-            for sname in (
-                "Weapon 1 Swap",
-                "Weapon 2 Swap",
-                "Weapon 1 Set 3",
-                "Weapon 2 Set 3",
-            )
-            if slot_items.get(sname) is not None
-        }
-        weapon1_skills: list[str] = []
-        for group in _extract_skill_groups(state):
-            if group.get("slot") == "Weapon 1" and group.get("enabled") is not False:
-                gems = group.get("gems")
-                if isinstance(gems, list):
-                    names = [
-                        str(g.get("name"))
-                        for g in gems
-                        if isinstance(g, Mapping) and g.get("name")
-                    ]
-                    if names:
-                        weapon1_skills.append(", ".join(names[:3]))
+        weapon_info = _analyze_weapon_slots(state, slot_items, summary_map)
+        calc_weapon_set = weapon_info["calc_weapon_set"]
+        weapon2_label = weapon_info["offhand_label"]
+        other_weapons = weapon_info["other_weapons"]
+        weapon1_skills = weapon_info["weapon1_skills"]
+        weapon1_empty = weapon_info["calc_main_empty"]
 
-        weapon1_empty = "Weapon 1" in slot_items and slot_items["Weapon 1"] is None
         if weapon1_empty:
             weapon1_empty_count += 1
             class_empty[class_key] += 1
@@ -1245,7 +1538,7 @@ def audit_session_rows_for_anomalies(
         from_char_import, weapon_switches = (
             snapshot_forensics(fetch_snapshot(sid)) if sid else (False, 0)
         )
-        # 주무기가 실제로 비어 있는 상태에서만 무기세트 반복 전환 이상으로 분류한다(주 스킬 비활성 단독 오분류 방지).
+        # 계산 무기 세트의 주무기가 실제로 비어 있는 상태에서만 무기세트 반복 전환 이상으로 분류한다.
         if weapon1_empty and weapon_switches >= 3:
             anomaly_codes.append("weapon_swap_empty_weapon1")
 
@@ -1276,6 +1569,7 @@ def audit_session_rows_for_anomalies(
                     "weapon2": weapon2_label,
                     "otherWeapons": other_weapons,
                     "weapon1Skills": weapon1_skills[:4],
+                    "calculationWeaponSet": calc_weapon_set,
                     "disabledSkill": disabled_skill,
                     "fromCharImport": from_char_import,
                     "weaponSetSwitches": weapon_switches,

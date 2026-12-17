@@ -6,6 +6,7 @@ import {
   findGemPatchProblem,
   findSkillReplacementProblem,
   newSkillGroupPatch,
+  resolveGemLevelControls,
   skillGroupReplacement,
 } from "../src/skillGroups.ts";
 
@@ -135,4 +136,95 @@ test("a gem patch that removes or replaces the unrecognised gem, or touches anot
   assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 1, name: null }), null);
   assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 2, index: 1, level: 5 }), null);
   assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, newSkillGroupPatch(ENGINE_UNRESOLVED_GROUPS, "Spark")), null);
+});
+
+test("PoB2 errMsg 없는 빈 이름 젬과 사용자 그룹의 isGem===false 항목을 전송 전 차단한다", () => {
+  const blankNameGroups = [
+    { index: 1, label: "", enabled: true, gems: [{ name: "   ", support: false, isGem: true }] },
+  ];
+  assert.equal(findSkillReplacementProblem(blankNameGroups)?.kind, "unresolved_gem");
+  assert.equal(findGemPatchProblem(blankNameGroups, { group: 1, index: 2, name: "Arc", support: false })?.kind, "unresolved_gem");
+  assert.equal(findGemPatchProblem(blankNameGroups, { group: 1, index: 1, name: null }), null);
+  assert.equal(findGemPatchProblem(blankNameGroups, { group: 1, index: 1, name: "Arc", support: false }), null);
+
+  const skillIdOnlyInUserGroup = [
+    {
+      index: 1,
+      label: "",
+      enabled: true,
+      gems: [
+        { name: "Shield Charge", support: false, isGem: false },
+        { name: "Faster Attacks", support: true, isGem: true },
+      ],
+    },
+  ];
+  assert.deepEqual(findSkillReplacementProblem(skillIdOnlyInUserGroup), {
+    kind: "unresolved_gem",
+    group: 1,
+    gemName: "Shield Charge",
+    error: "Unresolved non-gem skill 'Shield Charge'",
+  });
+  assert.equal(
+    findGemPatchProblem(skillIdOnlyInUserGroup, { group: 1, index: 2, level: 10 })?.kind,
+    "unresolved_gem",
+  );
+  assert.equal(findGemPatchProblem(skillIdOnlyInUserGroup, { group: 1, index: 1, name: null }), null);
+
+  // 장비·패시브 부여 그룹(source 존재)의 1번 부여 스킬(isGem: false)은 정상 허용한다.
+  const grantedGroup = [
+    {
+      index: 1,
+      label: "",
+      enabled: true,
+      source: "Item:1",
+      gems: [
+        { name: "Fire Bolt", support: false, isGem: false },
+        { name: "Scattershot", support: true, isGem: true },
+      ],
+    },
+  ];
+  assert.equal(findSkillReplacementProblem(grantedGroup), null);
+  assert.equal(findGemPatchProblem(grantedGroup, { group: 1, index: 2, enabled: false }), null);
+});
+
+test("resolveGemLevelControls는 젬별 maxLevel에 맞춰 입력 상한과 프리셋 버튼을 제한한다", () => {
+  // Portal(max 1): 1 고정
+  assert.deepEqual(resolveGemLevelControls({ level: 1, tooltip: { maxLevel: 1 } }), {
+    maxLevel: 1,
+    presets: [1],
+  });
+  // Enlighten/Empower(max 3): 타락 +1(4)까지만 허용하고 18/20/21 제거
+  assert.deepEqual(resolveGemLevelControls({ level: 3, tooltip: { maxLevel: 3 } }), {
+    maxLevel: 4,
+    presets: [1, 3, 4],
+  });
+  // Awakened Empower(max 4)
+  assert.deepEqual(resolveGemLevelControls({ level: 4, tooltip: { maxLevel: 4 } }), {
+    maxLevel: 5,
+    presets: [1, 4, 5],
+  });
+  // Awakened 보조 젬(max 5): 20/21 버튼 제거, 1·5·6 제공
+  assert.deepEqual(resolveGemLevelControls({ level: 5, tooltip: { maxLevel: 5 } }), {
+    maxLevel: 6,
+    presets: [1, 5, 6],
+  });
+  // Brand Recall / Blood and Sand(max 6)
+  assert.deepEqual(resolveGemLevelControls({ level: 6, tooltip: { maxLevel: 6 } }), {
+    maxLevel: 7,
+    presets: [1, 6, 7],
+  });
+  // 툴팁이 없을 때 카탈로그 maxLevel 폴백
+  assert.deepEqual(resolveGemLevelControls({ level: 3, tooltip: null }, 3), {
+    maxLevel: 4,
+    presets: [1, 3, 4],
+  });
+  // 일반 20레벨 젬 및 메타 부재 시 기존 프리셋 유지
+  assert.deepEqual(resolveGemLevelControls({ level: 20, tooltip: { maxLevel: 20 } }), {
+    maxLevel: 30,
+    presets: [1, 18, 20, 21],
+  });
+  assert.deepEqual(resolveGemLevelControls({ level: 20, tooltip: null }), {
+    maxLevel: 30,
+    presets: [1, 18, 20, 21],
+  });
 });

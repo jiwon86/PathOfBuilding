@@ -588,7 +588,7 @@ def test_admin_errors_http_auth_live_capture_and_session_anomalies(
         assert err_feed["total"] >= 4
         codes = {row["code"] for row in err_feed["items"]}
         assert "invalid_json_body" in codes
-        assert "http_404" in codes
+        assert "session_not_found" in codes
         assert "equip_failed" in codes
         assert "invalid_slot" in codes
         item_errs = admin_client.get(
@@ -1453,3 +1453,304 @@ def test_client_error_endpoint_body_limit_is_512_bytes(tmp_path: Path) -> None:
         over = at_limit[:-1] + b" }"
         assert client.post("/api/client-errors", content=over).status_code == 413
     assert len(_client_error_rows(tmp_path)) == 1
+
+
+def test_weapon_set_audit_default_attack_and_xml_drop_observability() -> None:
+    """운영 이상 탐지 오탐 3종(계산 세트 II/III, 기본 공격, XML 보존/주얼 누락) 회귀 검증."""
+    # 1) audit_session_rows_for_anomalies: 계산 무기 세트 II/III(active=1, calc=3 포함) 주무기 장착 시 오탐 금지
+    set2_state = _with_swap_set(_sample_state(weapon1=None, weapon2=None), calculation_set=2)
+    set3_state = _sample_state(weapon1=None, weapon2=None)
+    set3_state["slots"].append(
+        {
+            "name": "Weapon 1 Set 3",
+            "kind": "weapon",
+            "item": {"name": "Great Sword", "baseName": "Great Sword", "type": "Two Handed Sword"},
+        }
+    )
+    set3_state["summary"]["activeWeaponSet"] = 1
+    set3_state["summary"]["calculationWeaponSet"] = 3
+
+    # 반대로 계산 세트 II의 주무기도 비고 보조무기(Weapon 2 Swap)만 있을 때는 정확히 탐지한다.
+    set2_empty = _sample_state(weapon1=None, weapon2=None)
+    set2_empty["slots"].extend(
+        [
+            {"name": "Weapon 1 Swap", "kind": "weapon", "item": None},
+            {
+                "name": "Weapon 2 Swap",
+                "kind": "weapon",
+                "item": {"name": "Aegis", "baseName": "Tower Shield", "type": "Shield"},
+            },
+        ]
+    )
+    set2_empty["summary"]["activeWeaponSet"] = 2
+    set2_empty["summary"]["calculationWeaponSet"] = 2
+
+    xml_ws1 = '<PathOfBuilding><Items><ItemSet id="1" weaponSet="1"/></Items></PathOfBuilding>'
+    xml_ws2 = '<PathOfBuilding><Items><ItemSet id="1" weaponSet="2"/></Items></PathOfBuilding>'
+    swap_snap = zlib.compress(
+        json.dumps(
+            {
+                "xml": xml_ws2,
+                "history": {
+                    "past": [
+                        {"action": "character.patch", "xml": xml_ws1},
+                        {"action": "character.patch", "xml": xml_ws2},
+                        {"action": "character.patch", "xml": xml_ws1},
+                    ]
+                },
+            }
+        ).encode("utf-8")
+    )
+
+    audit = audit_session_rows_for_anomalies(
+        [
+            {
+                "session_id": "set2-ok-01",
+                "game": "poe2",
+                "state_gzip": gzip.compress(json.dumps(set2_state).encode("utf-8")),
+            },
+            {
+                "session_id": "set3-ok-01",
+                "game": "poe2",
+                "state_gzip": gzip.compress(json.dumps(set3_state).encode("utf-8")),
+            },
+            {
+                "session_id": "set2-empty",
+                "game": "poe2",
+                "state_gzip": gzip.compress(json.dumps(set2_empty).encode("utf-8")),
+            },
+        ],
+        fetch_snapshot=lambda _sid: swap_snap,
+    )
+    assert audit["anomalyCount"] == 1
+    assert audit["weapon1EmptyCount"] == 1
+    assert [item["sessionId"] for item in audit["items"]] == ["set2-empty"]
+    assert audit["items"][0]["anomalyCodes"] == [
+        "weapon1_missing_with_offhand",
+        "weapon_swap_empty_weapon1",
+    ]
+    assert audit["items"][0]["weapon2"] == "Aegis / Tower Shield [Shield]"
+    assert audit["items"][0]["calculationWeaponSet"] == 2
+
+    # 2) PoB2 자동 생성 단독 Default Attack은 weapon1_missing_with_skill 오탐에서 제외하되,
+    #    실제 주 스킬이거나 보조 젬이 연결된 Default Attack은 유지한다.
+    bare_default_state = _sample_state(
+        weapon1=None,
+        weapon2={"name": "Offhand Dagger", "baseName": "Kris", "type": "Dagger"},
+        main_skill={"name": "Spark", "disabled": False},
+    )
+    bare_default_state["skills"]["groups"] = [
+        {
+            "slot": "Weapon 1",
+            "source": "Default Attack",
+            "enabled": True,
+            "gems": [{"name": "Dagger Stab"}],
+        }
+    ]
+    bare_found = detect_import_anomalies(
+        raw_xml=None, saved_xml=None, state=bare_default_state
+    )
+    assert [row["code"] for row in bare_found] == ["weapon1_missing_with_offhand"]
+    assert bare_found[0]["detail"]["weapon1Skills"] == []
+
+    real_default_state = _sample_state(
+        weapon1=None,
+        weapon2=None,
+        main_skill={"name": "Mace Strike", "disabled": False},
+    )
+    real_default_state["skills"]["groups"] = [
+        {
+            "slot": "Weapon 1",
+            "source": "Default Attack",
+            "enabled": True,
+            "gems": [{"name": "Mace Strike"}],
+        }
+    ]
+    real_found = detect_import_anomalies(
+        raw_xml=None, saved_xml=None, state=real_default_state
+    )
+    assert [row["code"] for row in real_found] == ["weapon1_missing_with_skill"]
+
+    # 3) 패시브 트리 주얼·비활성 ItemSet·미장착 아이템 누락 시 droppedItems가 비지 않고 위치를 추적한다.
+    raw_tree_xml = """<PathOfBuilding2>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE\nKept Ring\nRuby Ring</Item>
+        <Item id="2">Rarity: RARE\nLost Jewel\nEmerald</Item>
+        <Item id="3">Rarity: RARE\nLost Backup\nDualstring Bow</Item>
+        <Item id="4">Rarity: UNIQUE\nKept Belt\nLeather Belt</Item>
+        <ItemSet id="1">
+          <Slot name="Ring 1" itemId="1"/>
+          <Slot name="Belt" itemId="4"/>
+        </ItemSet>
+        <ItemSet id="2">
+          <Slot name="Weapon 1" itemId="3"/>
+        </ItemSet>
+      </Items>
+      <Tree activeSpec="1">
+        <Spec>
+          <Sockets>
+            <Socket nodeId="26725" itemId="2"/>
+          </Sockets>
+        </Spec>
+      </Tree>
+    </PathOfBuilding2>"""
+    # 저장 시 아이템 ID가 1, 2로 재번호되더라도 실제 사라진 주얼·비활성 세트 무기를 정확히 지목해야 한다.
+    saved_tree_xml = """<PathOfBuilding2>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE\nKept Ring\nRuby Ring</Item>
+        <Item id="2">Rarity: UNIQUE\nKept Belt\nLeather Belt</Item>
+        <ItemSet id="1">
+          <Slot name="Ring 1" itemId="1"/>
+          <Slot name="Belt" itemId="2"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding2>"""
+    tree_state = _sample_state(
+        weapon1={"name": "Spear", "baseName": "Spear", "type": "Spear"}
+    )
+    tree_state["slots"].append(
+        {"name": "Ring 1", "kind": "ring", "item": {"name": "Kept Ring", "baseName": "Ruby Ring"}}
+    )
+    tree_found = detect_import_anomalies(
+        raw_xml=raw_tree_xml, saved_xml=saved_tree_xml, state=tree_state
+    )
+    tree_drop = next(row for row in tree_found if row["code"] == "xml_item_dropped")
+    dropped_slots = {entry["slot"]: entry["item"] for entry in tree_drop["detail"]["droppedItems"]}
+    assert "Jewel 26725" in dropped_slots and "Lost Jewel" in dropped_slots["Jewel 26725"]
+    assert "ItemSet 2:Weapon 1" in dropped_slots and "Lost Backup" in dropped_slots["ItemSet 2:Weapon 1"]
+    assert tree_drop["detail"]["preservedInXml"] is False
+    assert tree_drop["detail"]["permanentlyDroppedCount"] == 2
+
+    # 4) poe2_unresolved_items가 XML에 원본 아이템을 보존한 경우 preservedInXml=True로 영구 소실과 구분한다.
+    rune_xml = """<PathOfBuilding2>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE\nRuneforged Bow\nWarmonger Bow</Item>
+        <ItemSet id="1">
+          <Slot name="Weapon 1" itemId="1"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding2>"""
+    preserved_state = _sample_state(weapon1=None)
+    preserved_state["warnings"] = {
+        "blocking": [],
+        "advice": [
+            "Weapon 1 has an unknown rune base. The item is saved but excluded from calculations."
+        ],
+    }
+    preserved_found = detect_import_anomalies(
+        raw_xml=rune_xml, saved_xml=rune_xml, state=preserved_state
+    )
+    preserved_drop = next(
+        row for row in preserved_found if row["code"] == "xml_item_dropped"
+    )
+    assert preserved_drop["detail"]["preservedInXml"] is True
+    assert preserved_drop["detail"]["preservedCount"] == 1
+    assert preserved_drop["detail"]["permanentlyDroppedCount"] == 0
+    assert preserved_drop["detail"]["droppedItems"][0]["preservedInXml"] is True
+    assert "XML 보존" in preserved_drop["message"]
+
+
+def test_import_detail_observability_session_errors_and_swap_set2_no_false_positive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """임포트 진단 detail(kind, reasonCategory), 트리/젬 툴팁 game·sid, 세트 II 스왑 오탐 방지 검증."""
+    app = create_app(
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=lambda game: Engine(game=game, workers=1),
+    )
+    with TestClient(app, base_url=ORIGIN) as client:
+        # 1) invalid_provider_url의 kind가 error_logs.detail에 기록된다.
+        res_char = client.post(
+            "/api/sessions/import",
+            json={"url": "https://poe.ninja/poe2/profile/PrivAcc/league/character/PrivChar"},
+        )
+        assert res_char.status_code == 400
+
+        # 2) allocate / deallocate / gem-tooltip 에러 시 game·session_id가 함께 기록된다.
+        created = client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201
+        sid = created.json()["sessionId"]
+
+        assert (
+            client.post(f"/api/sessions/{sid}/tree/allocate", json={"nodeId": 99999999}).status_code
+            == 400
+        )
+        assert (
+            client.post(f"/api/sessions/{sid}/tree/deallocate", json={"nodeId": 99999999}).status_code
+            == 400
+        )
+        assert (
+            client.get(f"/api/sessions/{sid}/skills/gem-tooltip", params={"name": ""}).status_code
+            == 400
+        )
+
+        # 3) Weapon 1 Swap(세트 II)에 무기가 장착된 상태에서 무기 세트를 반복 전환해도
+        #    active=2(주무기 존재) 및 무변경 패치는 weapon_swap_empty_weapon1 오탐을 유발하지 않는다.
+        bow_raw = "Item Class: Bows\nRarity: Normal\nShortbow\n"
+        assert (
+            client.post(
+                f"/api/sessions/{sid}/items/equip",
+                json={"slot": "Weapon 1 Swap", "raw": bow_raw},
+            ).status_code
+            == 200
+        )
+        for ws in (2, 2, 2, 1, 2):
+            assert (
+                client.patch(
+                    f"/api/sessions/{sid}/character", json={"activeWeaponSet": ws}
+                ).status_code
+                == 200
+            )
+
+        # 4) build_load_failed 400 시 원문 누출 없이 reasonCategory를 detail에 기록한다.
+        for raw_reason, expected_cat in (
+            ("the build targets game version PrivateVer", "target_version_mismatch"),
+            ("Path of Building rejected: unknown tree version PrivateTree", "unknown_tree_version"),
+            ("Error parsing XML near PrivateTag", "xml_parse_error"),
+            ("Path of Building rejected PrivateReason", "other"),
+        ):
+            def _fail(*_args: Any, _msg: str = raw_reason, **_kwargs: Any) -> Any:
+                raise EngineCommandError("build_load_failed", _msg)
+
+            monkeypatch.setattr(WebSessionManager, "create_state_from_xml", _fail)
+            bad_load = client.post(
+                "/api/sessions/import",
+                json={"xml": "<PathOfBuilding><Build/></PathOfBuilding>"},
+            )
+            assert bad_load.status_code == 400
+            assert "Private" not in bad_load.text
+
+    with closing(sqlite3.connect(tmp_path / "sessions" / "analytics.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute("SELECT * FROM error_logs ORDER BY id").fetchall()]
+
+    # kind="character" 기록 확인
+    url_row = next(r for r in rows if r["code"] == "invalid_provider_url")
+    assert json.loads(url_row["detail_json"]) == {
+        "sourceProvider": "poe.ninja",
+        "kind": "character",
+    }
+
+    # allocate / deallocate / gem-tooltip에 game & session_id 일관 기록 확인
+    for target_path in (
+        "/api/sessions/:sid/tree/allocate",
+        "/api/sessions/:sid/tree/deallocate",
+        "/api/sessions/:sid/skills/gem-tooltip",
+    ):
+        matched = [r for r in rows if r["path"] == target_path]
+        assert matched, target_path
+        assert matched[0]["game"] == "poe2"
+        assert matched[0]["session_id"] == sid
+
+    # 세트 II 무기 보유 스왑에서 weapon_swap_empty_weapon1 오탐 0건 확인
+    assert not any(r["code"] == "weapon_swap_empty_weapon1" for r in rows)
+
+    # build_load_failed reasonCategory 4종 기록 + 원문 미누출 확인
+    load_rows = [r for r in rows if r["code"] == "build_load_failed"]
+    assert [json.loads(r["detail_json"])["reasonCategory"] for r in load_rows] == [
+        "target_version_mismatch",
+        "unknown_tree_version",
+        "xml_parse_error",
+        "other",
+    ]
+    assert all("Private" not in (r["detail_json"] or "") for r in load_rows)

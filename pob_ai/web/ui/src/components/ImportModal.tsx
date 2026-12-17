@@ -1,10 +1,14 @@
 // PoB 공유코드 · pobb.in URL · XML 파일 첨부 및 새 빌드 시작 모달/패널
 
-import React, { useRef, useState } from "react";
-import { FileUp, Link2, Sparkles, Upload } from "lucide-react";
+import React, { useMemo, useRef, useState } from "react";
+import { FileUp, Link2, Plus, Upload } from "lucide-react";
 import { api, formatApiError } from "../api";
 import { useI18n } from "../i18n";
-import { BUILD_FILE_ACCEPT, resolveBuildImportPayload } from "../buildInput";
+import {
+  BUILD_FILE_ACCEPT,
+  detectBuildInputWarning,
+  resolveBuildImportPayload,
+} from "../buildInput";
 import type { BuildState, GameId, GameSelection } from "../types";
 
 interface Props {
@@ -33,6 +37,12 @@ export const ImportPanel: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  // poe.ninja 캐릭터·목록 URL처럼 직접 열 수 없는 링크는 제출 전 즉시 안내한다.
+  const inputWarning = useMemo(() => {
+    if (mode === "url") return detectBuildInputWarning(urlText, { isKo, lang });
+    if (mode === "code") return detectBuildInputWarning(codeText, { isKo, lang });
+    return null;
+  }, [mode, urlText, codeText, isKo, lang]);
 
   // 새 빌드 퀵 시작 상태
   const [newGame, setNewGame] = useState<GameId>(gamesAvailable.poe2 ? "poe2" : "poe1");
@@ -82,7 +92,7 @@ export const ImportPanel: React.FC<Props> = ({
           throw new Error(
             tKey(
               "import.emptyUrlError",
-              "Enter a pobb.in, Maxroll (/poe2/pob), poe.ninja, pob.codes, or share URL.",
+              "Enter a pobb.in, Maxroll (/poe2/pob), poe.ninja (/pob/), pob.codes, or share URL.",
             ),
           );
         }
@@ -157,7 +167,7 @@ export const ImportPanel: React.FC<Props> = ({
           className={`btn btn-sm ${mode === "new" ? "btn-gold" : ""}`}
           onClick={() => setMode("new")}
         >
-          <Sparkles size={14} /> {tKey("import.mode.new", "New Build")}
+          <Plus size={14} /> {tKey("import.mode.new", "New Build")}
         </button>
       </div>
 
@@ -201,7 +211,10 @@ export const ImportPanel: React.FC<Props> = ({
             "Paste PoB share code (eNr...), raw XML, or PoE 2 .build JSON here...",
           )}
           value={codeText}
-          onChange={(e) => setCodeText(e.target.value)}
+          onChange={(e) => {
+            setCodeText(e.target.value);
+            if (error) setError(null);
+          }}
         />
       )}
 
@@ -210,7 +223,10 @@ export const ImportPanel: React.FC<Props> = ({
           className="input-field"
           placeholder="https://pobb.in/... | https://maxroll.gg/poe2/pob/... | https://poe.ninja/poe2/pob/..."
           value={urlText}
-          onChange={(e) => setUrlText(e.target.value)}
+          onChange={(e) => {
+            setUrlText(e.target.value);
+            if (error) setError(null);
+          }}
         />
       )}
 
@@ -352,7 +368,11 @@ export const ImportPanel: React.FC<Props> = ({
         </label>
       )}
 
-      {error && <div className="error-banner">{error}</div>}
+      {(error || inputWarning) && (
+        <div className="error-banner" role="alert">
+          {error ?? inputWarning?.message}
+        </div>
+      )}
 
       {mode !== "file" && (
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

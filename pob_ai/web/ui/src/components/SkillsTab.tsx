@@ -19,6 +19,7 @@ import {
   findGemPatchProblem,
   findSkillReplacementProblem,
   newSkillGroupPatch,
+  resolveGemLevelControls,
   skillGroupReplacement,
   type SkillRequestProblem,
 } from "../skillGroups";
@@ -632,9 +633,16 @@ export const SkillsTab: React.FC<Props> = ({
   // 엔진이 거절할 것이 확실한 요청(가져온 빌드의 미지원 젬, 젬 없는 그룹)은 보내지 않고 원인과 해결 방법을 알린다.
   const describeSkillProblem = (problem: SkillRequestProblem): string => {
     if (problem.kind === "unresolved_gem") {
+      const trimmedName = problem.gemName.trim();
+      if (!trimmedName) {
+        return t(
+          `그룹 ${problem.group}에 이름이 비어 있거나 인식할 수 없는 젬이 있어 스킬 변경을 저장할 수 없습니다. 이 젬을 교체하거나 제거하고, 필요하면 그룹을 삭제하세요.`,
+          `Group ${problem.group} contains a blank or unrecognised gem, so skill changes cannot be saved. Replace or remove that gem, or delete the group.`,
+        );
+      }
       return t(
-        `그룹 ${problem.group}의 "${problem.gemName}" 젬을 PoB가 인식하지 못해 스킬 변경을 저장할 수 없습니다. 이 젬을 교체하거나 제거하고, 필요하면 그룹을 삭제하세요.`,
-        `PoB does not recognise "${problem.gemName}" in group ${problem.group}, so skill changes cannot be saved. Replace or remove that gem, or delete the group.`,
+        `그룹 ${problem.group}의 "${trimmedName}" 젬을 PoB가 인식하지 못해 스킬 변경을 저장할 수 없습니다. 이 젬을 교체하거나 제거하고, 필요하면 그룹을 삭제하세요.`,
+        `PoB does not recognise "${trimmedName}" in group ${problem.group}, so skill changes cannot be saved. Replace or remove that gem, or delete the group.`,
       );
     }
     const name = problem.label || `#${problem.group}`;
@@ -829,6 +837,16 @@ export const SkillsTab: React.FC<Props> = ({
   const canEditInspected = Boolean(!readOnly && inspectedGroup && (!inspectedGroup.source ||
     (state.game === "poe2" && !inspectedGroup.noSupports && drawer?.kind === "inspect" &&
       drawer.gemIdx > 0 && inspectedGem?.support)));
+
+  // 장착 젬 툴팁·카탈로그의 maxLevel을 반영해 레벨 상한과 빠른 프리셋 버튼을 계산한다.
+  const inspectedCatalogueEntry = inspectedGem ? equippedCatalogueEntry(inspectedGem) : undefined;
+  const inspectedCatalogueMaxLevel =
+    inspectedCatalogueEntry && "maxLevel" in inspectedCatalogueEntry
+      ? (inspectedCatalogueEntry as { maxLevel?: number | null }).maxLevel
+      : undefined;
+  const inspectedLevelControls = inspectedGem
+    ? resolveGemLevelControls(inspectedGem, inspectedCatalogueMaxLevel)
+    : { maxLevel: 30, presets: [1, 18, 20, 21] };
 
   const pickTargetGroup =
     drawer?.kind === "pick-support"
@@ -1592,30 +1610,37 @@ export const SkillsTab: React.FC<Props> = ({
                               className="input-field gem-num-input"
                               value={inspectedGem.level}
                               min={1}
-                              max={30}
+                              max={inspectedLevelControls.maxLevel}
                               disabled={busy || !canEditInspected}
                               onChange={(e) =>
                                 sendGemPatch({
                                   group: inspectedGroup.index,
                                   index: drawer.gemIdx + 1,
-                                  level: Math.max(1, Math.min(30, Number(e.target.value) || 1)),
+                                  level: Math.max(
+                                    1,
+                                    Math.min(
+                                      inspectedLevelControls.maxLevel,
+                                      Math.floor(Number(e.target.value) || 1),
+                                    ),
+                                  ),
                                 })
                               }
                             />
                             {canEditInspected &&
-                              [1, 18, 20, 21].map((lv) => (
+                              inspectedLevelControls.presets.map((lv) => (
                                 <button
                                   key={lv}
                                   type="button"
                                   className={`preset-mini-btn ${inspectedGem.level === lv ? "is-active" : ""}`}
                                   disabled={busy}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    if (inspectedGem.level === lv) return;
                                     sendGemPatch({
                                       group: inspectedGroup.index,
                                       index: drawer.gemIdx + 1,
                                       level: lv,
-                                    })
-                                  }
+                                    });
+                                  }}
                                 >
                                   {lv}
                                 </button>

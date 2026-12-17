@@ -133,3 +133,65 @@ test("variant nodes and multiple-choice options delegate to server, charge 0pt, 
   assert.equal(isVariantRequirementVisible(nodes[3], alloc, choices), true);
   assert.equal(isVariantRequirementVisible(nodes[4], alloc, choices), false);
 });
+
+test("dormantWeaponSets 보존 노드 재할당과 미해금 무기 세트 III 할당을 사전 차단한다", () => {
+  const graph = buildTreeGraph({
+    nodes: [
+      { id: 1, type: "ClassStart", name: "Start", ascendancy: null, linked: [2] },
+      { id: 2, type: "Normal", name: "Small Node", ascendancy: null, linked: [1, 3] },
+      { id: 3, type: "Normal", name: "Dormant Node", ascendancy: null, linked: [2] },
+      { id: 50042, type: "Notable", name: "Manifold Master", ascendancy: "Master at Arms", linked: [8478] },
+      { id: 8478, type: "Notable", name: "Bow Mastery", ascendancy: "Master at Arms", isFreeAllocate: true, linked: [50042] },
+    ],
+  });
+  const lockedServer = {
+    allocatedIds: [1, 2],
+    dormantWeaponSets: { "3": 3 },
+    weaponSetCount: 2,
+    points: { used: 1, weaponSet1Used: 0, weaponSet2Used: 0, weaponSet3Used: 0 },
+  };
+  const beforeLocked = predictionFromState(graph, items, lockedServer);
+
+  // 비활성 무기 세트에 보존된 노드의 allocate는 dormant_conflict로 차단하고, deallocate는 서버 removeParked로 위임한다.
+  assert.deepEqual(
+    predictOp(graph, items, lockedServer, beforeLocked, { action: "allocate", nodeId: 3 }),
+    { ok: false, reason: "dormant_conflict" },
+  );
+  assert.deepEqual(
+    predictOp(graph, items, lockedServer, beforeLocked, { action: "deallocate", nodeId: 3 }),
+    { ok: false, reason: "weapon_set_switch" },
+  );
+
+  // Manifold Master(50042) 미할당 상태의 무기 세트 III 할당 및 무료 무기 숙련 할당은 weapon_set_locked로 차단한다.
+  assert.deepEqual(
+    predictOp(graph, items, lockedServer, beforeLocked, { action: "allocate", nodeId: 2, weaponSet: 3 }),
+    { ok: false, reason: "weapon_set_locked" },
+  );
+  assert.deepEqual(
+    predictOp(graph, items, lockedServer, beforeLocked, { action: "allocate", nodeId: 8478, weaponSet: 1 }),
+    { ok: false, reason: "weapon_set_locked" },
+  );
+
+  // Manifold Master(50042)가 할당되면 무기 세트 III 할당을 정상 예측하고, 무료 숙련은 세트 지정 시 서버로 위임한다.
+  const unlockedServer = {
+    allocatedIds: [1, 50042],
+    weaponSetCount: 3,
+    points: { used: 0, weaponSet1Used: 0, weaponSet2Used: 0, weaponSet3Used: 0 },
+  };
+  const beforeUnlocked = predictionFromState(graph, items, unlockedServer);
+  const ws3Alloc = predictOp(graph, items, unlockedServer, beforeUnlocked, {
+    action: "allocate",
+    nodeId: 2,
+    weaponSet: 3,
+  });
+  assert.equal(ws3Alloc.ok, true);
+  assert.equal(ws3Alloc.prediction.weaponSets.get(2), 3);
+  assert.deepEqual(
+    predictOp(graph, items, unlockedServer, beforeUnlocked, { action: "allocate", nodeId: 8478, weaponSet: 0 }),
+    { ok: false, reason: "weapon_set_forbidden" },
+  );
+  assert.deepEqual(
+    predictOp(graph, items, unlockedServer, beforeUnlocked, { action: "allocate", nodeId: 8478, weaponSet: 1 }),
+    { ok: false, reason: "weapon_set_switch" },
+  );
+});

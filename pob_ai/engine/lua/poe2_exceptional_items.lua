@@ -11,7 +11,12 @@ function M.install()
 	setmetatable(bases, {
 		__index = function(names, name)
 			local base = type(name) == "string" and name:match("^Exceptional (.+)$")
-			if base then return rawget(names, base) end
+			if not base then return end
+			local candidates = rawget(names, base)
+			if candidates then return candidates end
+			-- ParseRaw strips Superior only at the start of the original base line.
+			local plain = base:match("^Superior (.+)$")
+			if plain then return rawget(names, plain) end
 		end,
 	})
 

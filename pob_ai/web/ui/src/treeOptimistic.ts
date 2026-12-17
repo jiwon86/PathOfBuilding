@@ -26,6 +26,7 @@ import {
   isAttributeOptionUnlocked,
   isFreeWeaponMastery,
   isPassiveUnlocked,
+  isWeaponMasteryLocked,
   MANIFOLD_MASTER_NODE_ID,
 } from "./passiveNodeUnlock.ts";
 
@@ -81,6 +82,8 @@ export type UnpredictableReason =
   | "already_allocated"
   | "weapon_set_switch"
   | "weapon_set_forbidden"
+  | "weapon_set_locked"
+  | "dormant_conflict"
   | "unreachable"
   | "point_limit"
   | "attribute_locked";
@@ -842,6 +845,12 @@ export function predictOp(
   const node = graph.nodes.get(op.nodeId);
   if (!node) return { ok: false, reason: "unknown_node" };
   if (isStart(node)) return { ok: false, reason: "start_node" };
+  // 비활성 무기 세트에 보존(dormant)된 노드는 먼저 해제해야 다시 할당할 수 있다(tree.lua:731).
+  // 반대로 보존 노드 해제는 서버의 removeParked 경로로 단일 위임한다(tree.lua:874).
+  if (serverTree.dormantWeaponSets?.[String(node.id)] !== undefined) {
+    if (op.action === "allocate") return { ok: false, reason: "dormant_conflict" };
+    return { ok: false, reason: "weapon_set_switch" };
+  }
   if (node.type === "Mastery" || op.masteryEffect !== undefined) return { ok: false, reason: "mastery" };
   // 선택형 전직 노드(isMultipleChoiceVariant), 조건부 하위 노드, 다중 선택 무료 옵션은 서버 단일 트랜잭션에 위임한다.
   if (
@@ -854,7 +863,23 @@ export function predictOp(
     return { ok: false, reason: "variant" };
   }
   // 다재다능한 대가(#50042) 및 무료 무기 숙련 노드는 무기 세트 3 해금·세트당 1개 제약을 서버가 직접 확정한다.
-  if (node.id === MANIFOLD_MASTER_NODE_ID || isFreeWeaponMastery(node)) {
+  if (node.id === MANIFOLD_MASTER_NODE_ID) {
+    if (op.action === "deallocate" && !before.allocated.has(node.id)) {
+      return { ok: false, reason: "not_allocated" };
+    }
+    return { ok: false, reason: "weapon_set_switch" };
+  }
+  if (isFreeWeaponMastery(node)) {
+    if (op.action === "deallocate") {
+      return { ok: false, reason: before.allocated.has(node.id) ? "weapon_set_switch" : "not_allocated" };
+    }
+    // 다재다능한 대가 미할당 또는 공용(0) 모드 배정은 엔진이 400 invalid_argument로 거절한다.
+    if (isWeaponMasteryLocked(node, before.allocated) || serverTree.weaponSetCount === 2) {
+      return { ok: false, reason: "weapon_set_locked" };
+    }
+    if ((op.weaponSet ?? 0) === 0) {
+      return { ok: false, reason: "weapon_set_forbidden" };
+    }
     return { ok: false, reason: "weapon_set_switch" };
   }
   const work = new Work(graph, items, before);
@@ -878,6 +903,14 @@ export function predictOp(
   }
 
   const mode: WeaponSetMode = op.weaponSet ?? 0;
+  // PoE 2 무기 세트 III는 다재다능한 대가(50042)가 할당되어야 사용할 수 있다(passive_click.lua:71).
+  if (mode === 3) {
+    const hasManifoldNode = graph.nodes.has(MANIFOLD_MASTER_NODE_ID);
+    const ws3Unlocked = hasManifoldNode
+      ? work.isAllocated(MANIFOLD_MASTER_NODE_ID) && serverTree.weaponSetCount !== 2
+      : serverTree.weaponSetCount === 3 || work.isAllocated(MANIFOLD_MASTER_NODE_ID);
+    if (!ws3Unlocked) return { ok: false, reason: "weapon_set_locked" };
+  }
   const attrIdx = attributeIndexOf(node, op);
   if ((op.attribute !== undefined || op.attributeIndex !== undefined) && (attrIdx === null || !node.isAttribute)) {
     // The server refuses these; let it say why.

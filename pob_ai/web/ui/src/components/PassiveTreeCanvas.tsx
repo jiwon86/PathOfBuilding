@@ -985,10 +985,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     [layout, selectedClass, selectedAscendancy, secondaryAscendancy],
   );
 
-  // 현재 선택된 주/보조 전직의 포인트 상한(8/8) 초과 여부 계산 (최단 경로 비용 포함)
+  // 현재 선택된 주/보조 전직의 포인트 상한(8/8) 초과 여부 및 동일 전직 내 도달 가능성 계산 (최단 경로 비용 포함)
   const checkAscendancyCap = (
     node: TreeLayoutNode,
-  ): { exceeded: boolean; cost: number; used: number; avail: number } | null => {
+  ): { exceeded: boolean; unreachable?: boolean; cost: number; used: number; avail: number } | null => {
     if (!node.ascendancy || node.isAscendancyStart || node.type === "AscendClassStart") {
       return null;
     }
@@ -1002,7 +1002,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const secAvail = treePoints?.secondaryAscendancyAvailable ?? 8;
 
     // 동일 전직 서브그래프 내 최단 미할당 경로 0-1 BFS로 필요 전직 포인트 계산 (무료 할당·다중 선택 옵션은 0pt)
-    let cost = node.isFreeAllocate || node.isMultipleChoiceOption ? 0 : 1;
+    let cost: number | null = null;
     if (layout) {
       const dist = new Map<number, number>();
       const deque: number[] = [];
@@ -1038,6 +1038,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           }
         }
       }
+      // BFS가 대상 노드에 닿지 못하면 동일 전직 내 도달 불가 상태이므로 통과시키지 않고 차단한다.
+      if (cost === null) {
+        return {
+          exceeded: true,
+          unreachable: true,
+          cost: 0,
+          used: isSecondary ? secUsed : ascUsed,
+          avail: isSecondary ? secAvail : ascAvail,
+        };
+      }
+    } else {
+      cost = 1;
     }
 
     if (cost === 0) return { exceeded: false, cost: 0, used: ascUsed, avail: ascAvail };
@@ -3479,13 +3491,65 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
 
-    // 데스크톱에서 PoE2 스탯 선택 노드 클릭 시 인라인 3택 팝오버 표시 (모바일 시트는 하단 버튼에서 직접 선택)
+    const isAllocated = allocSet.has(node.id);
+    const isDormantNode = layout?.game === "poe2" && dormantNodeIds.has(node.id);
+    // 비활성 무기 세트에 보존(dormant)된 노드는 속성 팝오버를 열지 않고 즉시 보존 할당을 제거한다.
+    if (isDormantNode && !isAllocated) {
+      setAttrPicker(null);
+      setChoicePicker(null);
+      onToggleNode(node, true);
+      return;
+    }
+
+    if (!isAllocated) {
+      const ascCap = checkAscendancyCap(node);
+      if (ascCap?.unreachable) {
+        setAttrPicker(null);
+        setChoicePicker(null);
+        showModeNotice(
+          t(
+            "현재 전직 트리에서 이 노드로 연결할 수 있는 경로가 없습니다.",
+            "No reachable path to this ascendancy node from your allocated passives.",
+          ),
+        );
+        return;
+      }
+      if (ascCap?.exceeded) {
+        setAttrPicker(null);
+        setChoicePicker(null);
+        showModeNotice(
+          ascCap.used >= ascCap.avail
+            ? t(
+                `전직 포인트 상한(${ascCap.used}/${ascCap.avail})에 도달했습니다. 기존 전직 노드를 해제한 뒤 할당하세요.`,
+                `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail}). Refund an ascendancy passive first.`,
+              )
+            : t(
+                `전직 포인트가 부족합니다 (${ascCap.used}/${ascCap.avail}, 경로에 ${ascCap.cost}pt 필요).`,
+                `Not enough Ascendancy points (${ascCap.used}/${ascCap.avail}, path requires ${ascCap.cost}pt).`,
+              ),
+        );
+        return;
+      }
+      if (layout?.game === "poe2" && allocMode > 0 && isWeaponSetForbidden(node)) {
+        setAttrPicker(null);
+        setChoicePicker(null);
+        showModeNotice(
+          t(
+            "키스톤·주얼 소켓·전직 노드는 무기 세트 포인트를 사용할 수 없습니다. [공용 일반] 모드에서 할당하세요.",
+            "Keystones, jewel sockets, and ascendancy passives cannot use weapon set points. Switch to Main mode.",
+          ),
+        );
+        return;
+      }
+    }
+
+    // 데스크톱에서 PoE2 스탯 선택 노드 클릭 시 인라인 3택 팝오버 표시 (보존·전직 상한 검사 통과 후에만 열기)
     if (!fromTouchSheet && layout?.game === "poe2" && node.isAttribute) {
       const wrap = wrapRef.current;
       const wrapW = wrap?.clientWidth ?? 640;
       const wrapH = wrap?.clientHeight ?? 480;
       const popW = 218;
-      const popH = allocSet.has(node.id) ? 185 : 145;
+      const popH = isAllocated ? 185 : 145;
       const cam = camRef.current;
       const nodeSx = wrapW / 2 + (node.x - cam.x) * cam.zoom;
       const nodeSy = wrapH / 2 + (node.y - cam.y) * cam.zoom;
@@ -3503,24 +3567,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
 
     setAttrPicker(null);
-    const isAllocated = allocSet.has(node.id);
-    if (!isAllocated) {
-      const ascCap = checkAscendancyCap(node);
-      if (ascCap?.exceeded) {
-        showModeNotice(
-          ascCap.used >= ascCap.avail
-            ? t(
-                `전직 포인트 상한(${ascCap.used}/${ascCap.avail})에 도달했습니다. 기존 전직 노드를 해제한 뒤 할당하세요.`,
-                `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail}). Refund an ascendancy passive first.`,
-              )
-            : t(
-                `전직 포인트가 부족합니다 (${ascCap.used}/${ascCap.avail}, 경로에 ${ascCap.cost}pt 필요).`,
-                `Not enough Ascendancy points (${ascCap.used}/${ascCap.avail}, path requires ${ascCap.cost}pt).`,
-              ),
-        );
-        return;
-      }
-    }
 
     // PoE2 선택형 전직 노드(isMultipleChoiceVariant) 및 PoE1 숙련(Mastery) 클릭 시 2단 선택·프리뷰 패널 표시
     const hasVariantChoices = Boolean(node.variantOptions?.length);
@@ -4787,17 +4833,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                               "미할당 (클릭하여 숙련 효과 선택)",
                               "Unallocated (click to pick a mastery effect)",
                             )
+                      : layout.game === "poe2" && dormantNodeIds.has(hovered.node.id)
+                        ? t(
+                            "[무기 세트 III 잠김] 보존됨 (다재다능한 대가 재할당 시 복원 · 클릭하여 제거)",
+                            "[Weapon Set III Locked] Preserved (restore with Manifold Master or click to remove)",
+                          )
                       : layout.game === "poe2" && hovered.node.isAttribute
                         ? allocSet.has(hovered.node.id)
                           ? `${wsPrefix}${t("할당됨 (클릭하여 힘·민·지 변경 / 무기 세트 전환 / 해제)", "Allocated (click to change Str/Dex/Int, switch set, or refund)")}`
                           : t(
                               `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : allocMode === 3 ? "무기 세트 III" : "공용"} 힘·민·지 3중 선택 할당)`,
                               `Unallocated (click to pick Str/Dex/Int${allocMode === 1 ? " for Weapon Set I" : allocMode === 2 ? " for Weapon Set II" : allocMode === 3 ? " for Weapon Set III" : ""})`,
-                            )
-                        : layout.game === "poe2" && dormantNodeIds.has(hovered.node.id)
-                          ? t(
-                              "[무기 세트 III 잠김] 보존됨 (다재다능한 대가 재할당 시 복원 · 클릭하여 제거)",
-                              "[Weapon Set III Locked] Preserved (restore with Manifold Master or click to remove)",
                             )
                         : layout.game === "poe2" && allocMode === 0 && !allocSet.has(hovered.node.id) && isFreeWeaponMastery(hovered.node)
                           ? t(
@@ -4820,6 +4866,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                                 : `${wsPrefix}${t("할당됨 (클릭하여 해제)", "Allocated (click to refund)")}`
                             : (() => {
                                 const ascCap = checkAscendancyCap(hovered.node);
+                                if (ascCap?.unreachable) {
+                                  return t(
+                                    "현재 전직 트리에서 연결 불가 (선행 경로 필요)",
+                                    "Unreachable in current ascendancy tree",
+                                  );
+                                }
                                 if (ascCap?.exceeded) {
                                   return ascCap.used >= ascCap.avail
                                     ? t(
@@ -5229,6 +5281,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 return;
               }
               const ascCap = checkAscendancyCap(target);
+              if (ascCap?.unreachable) {
+                showModeNotice(
+                  t(
+                    "현재 전직 트리에서 이 노드로 연결할 수 있는 경로가 없습니다.",
+                    "No reachable path to this ascendancy node from your allocated passives.",
+                  ),
+                );
+                return;
+              }
               if (ascCap?.exceeded) {
                 showModeNotice(
                   ascCap.used >= ascCap.avail
@@ -5311,7 +5372,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 })}
               </div>
               {lockNote && <div className="poe-attr-stat">{lockNote}</div>}
-              {isAlloc && curWs !== allocMode && (
+              {isAlloc && curWs !== allocMode && !(allocMode > 0 && isWeaponSetForbidden(attrPicker.node)) && (
                 <button
                   type="button"
                   disabled={busy}
@@ -5397,7 +5458,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             .map((req) => ({ node: req, allocated: allocSet.has(req.id) }));
           const pinUnlocks = unlockDependentsByReq.get(pinNode.id);
           const ascCap = canEdit && !isAlloc ? checkAscendancyCap(pinNode) : null;
-          const isAttrNode = layout.game === "poe2" && Boolean(pinNode.isAttribute);
+          const isDormantPin = layout.game === "poe2" && dormantNodeIds.has(pinNode.id) && !isAlloc;
+          const isAttrNode =
+            layout.game === "poe2" && Boolean(pinNode.isAttribute) && !isDormantPin && !ascCap?.exceeded;
           const hasChoicePicker =
             !isAttrNode &&
             !switchName &&
@@ -5445,6 +5508,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             primaryBtnLabel = `${switchLabel}: ${useLocalizedPack ? translateClass(layout.game, switchName).text : switchName}`;
             primaryBtnTone = "gold";
             primaryDisabled = busy || !onChangeCharacter;
+          } else if (isDormantPin) {
+            primaryBtnLabel = t("보존 할당 제거", "Remove Dormant Allocation");
+            primaryBtnTone = "danger";
+          } else if (ascCap?.unreachable) {
+            primaryBtnLabel = t("전직 경로 연결 불가", "Unreachable in Ascendancy");
+            primaryDisabled = true;
           } else if (ascCap?.exceeded) {
             primaryBtnLabel = t(
               `전직 포인트 부족 (${ascCap.used}/${ascCap.avail})`,

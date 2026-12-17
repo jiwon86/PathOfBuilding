@@ -522,3 +522,256 @@ def test_poe2_build_planner_http_export_and_import_roundtrip(tmp_path: Path) -> 
         assert notice["importedSkills"] == 1
         assert notice["equippedUniques"] == 1
         assert notice["rareSlotNotes"] == 1
+
+
+def test_pobbin_user_paths_non_build_rejection_and_pob_scheme() -> None:
+    # /u/<username>/<id> 및 /u/<username>/<id>/raw, /<id>/raw, pob://·pob2:// 래핑 허용
+    valid_cases = [
+        (
+            "https://pobb.in/u/Fubgun/spark_325",
+            ("pobb.in", "https://pobb.in/u/Fubgun/spark_325/raw"),
+        ),
+        (
+            "https://www.pobb.in/u/Zizaran/rf-build/raw",
+            ("pobb.in", "https://pobb.in/u/Zizaran/rf-build/raw"),
+        ),
+        (
+            "https://pobb.in/AbCd_1234/raw",
+            ("pobb.in", "https://pobb.in/AbCd_1234/raw"),
+        ),
+        (
+            "pob://pobb.in/AbCd_1234",
+            ("pobb.in", "https://pobb.in/AbCd_1234/raw"),
+        ),
+        (
+            "pob2://pobb.in/u/Fubgun/spark_325",
+            ("pobb.in", "https://pobb.in/u/Fubgun/spark_325/raw"),
+        ),
+        (
+            "pob2://poe.ninja/poe2/pob/9ab12",
+            ("poe.ninja", "https://poe.ninja/poe2/pob/raw/9ab12"),
+        ),
+    ]
+    for url, expected in valid_cases:
+        assert resolve_external_build_url(url) == expected
+        assert external_build_provider(url) == expected[0]
+
+    # 비빌드 경로는 업스트림 404→502를 유발하기 전에 400 invalid_provider_url로 선차단
+    for bad_path in (
+        "/user/alice",
+        "/users/alice/builds",
+        "/builds/spark",
+        "/about",
+        "/login",
+        "/api/v1/builds",
+        "/u/alice",
+        "/u/alice/build/extra",
+        "/AbCd_1234/extra",
+        "/raw",
+        "/pob",
+        "//AbCd_1234",
+    ):
+        with pytest.raises(WebInputError) as error:
+            resolve_external_build_url("https://pobb.in" + bad_path)
+        assert (error.value.code, error.value.status_code) == (
+            "invalid_provider_url",
+            400,
+        )
+        assert error.value.params == {"provider": "pobb.in", "kind": "format"}
+
+    # pob:// 스킴이라도 비허용 호스트·사설 IP·인증 정보는 차단 유지
+    for bad_scheme_url in (
+        "pob://evil.example/AbCd_1234",
+        "pob2://127.0.0.1/AbCd_1234",
+        "pob://user@pobb.in/AbCd_1234",
+        "pob://pobb.in:8443/AbCd_1234",
+    ):
+        assert external_build_provider(bad_scheme_url) is None
+        with pytest.raises(WebInputError) as error:
+            resolve_external_build_url(bad_scheme_url)
+        assert error.value.code == "unsupported_url_host"
+
+
+def test_poe_ninja_case_insensitive_and_profile_character_classification() -> None:
+    # 세그먼트 대소문자를 무시하되 공유 ID 원본 대소문자는 보존한다.
+    for url, expected_raw in (
+        (
+            "https://poe.ninja/PoE2/PoB/AbC_123",
+            "https://poe.ninja/poe2/pob/raw/AbC_123",
+        ),
+        (
+            "https://poe.ninja/POE1/POB/RAW/XyZ_987",
+            "https://poe.ninja/poe1/pob/raw/XyZ_987",
+        ),
+    ):
+        assert resolve_external_build_url(url) == ("poe.ninja", expected_raw)
+
+    # /profile/ 및 대소문자 혼합 /Builds/.../Character/... 주소는 kind="character"로 분류한다.
+    for url in (
+        "https://poe.ninja/poe2/profile/PrivAccount-0001/dawn/character/PrivHero",
+        "https://poe.ninja/poe1/profile/PrivAccount/character/PrivHero",
+        "https://poe.ninja/POE2/Profile/PrivAccount",
+        "https://poe.ninja/POE2/BUILDS/league/CHARACTER/PrivAccount/PrivHero",
+    ):
+        with pytest.raises(WebInputError) as error:
+            resolve_external_build_url(url)
+        assert (error.value.code, error.value.status_code) == (
+            "invalid_provider_url",
+            400,
+        )
+        assert error.value.params == {"provider": "poe.ninja", "kind": "character"}
+        assert "캐릭터" in error.value.public_message
+        assert "Priv" not in error.value.public_message
+
+    with pytest.raises(WebInputError) as list_err:
+        resolve_external_build_url("https://poe.ninja/POE2/BUILDS/league")
+    assert list_err.value.params == {"provider": "poe.ninja", "kind": "list"}
+
+
+def test_fetch_upstream_redirects_rate_limit_retries_and_no_4xx_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(pobbin, "_UPSTREAM_RETRY_DELAY", 0.0)
+    real_async_client = httpx.AsyncClient
+
+    class _AsyncBytes(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            yield self._data
+
+    def ok_response(data: bytes) -> httpx.Response:
+        return httpx.Response(200, stream=_AsyncBytes(data))
+
+    def install_transport(handler: Any) -> list[str]:
+        seen: list[str] = []
+
+        def wrapped(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return handler(request, len(seen))
+
+        def make_client(**kwargs: Any) -> httpx.AsyncClient:
+            return real_async_client(transport=httpx.MockTransport(wrapped), **kwargs)
+
+        monkeypatch.setattr(pobbin.httpx, "AsyncClient", make_client)
+        return seen
+
+    # 1) 동일 허용 호스트 리다이렉트(최대 2회)는 안전 추적해 성공한다.
+    seen = install_transport(
+        lambda req, n: (
+            httpx.Response(302, headers={"Location": "/u/fubgun/AbCd_1234/raw"})
+            if n == 1
+            else httpx.Response(
+                301, headers={"Location": "https://www.pobb.in/u/fubgun/AbCd_1234/raw"}
+            )
+            if n == 2
+            else ok_response(b"eNrRedirectOk")
+        )
+    )
+    assert asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234")) == "eNrRedirectOk"
+    assert len(seen) == 3
+
+    # 2) 리다이렉트 3회 이상(2회 초과)은 차단한다.
+    seen = install_transport(
+        lambda _req, _n: httpx.Response(
+            302, headers={"Location": "https://pobb.in/AbCd_1234/raw"}
+        )
+    )
+    with pytest.raises(WebInputError) as too_many_redirects:
+        asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234"))
+    assert (too_many_redirects.value.code, too_many_redirects.value.status_code) == (
+        "upstream_fetch_failed",
+        502,
+    )
+    assert too_many_redirects.value.params == {
+        "provider": "pobb.in",
+        "upstreamStatus": 302,
+    }
+    assert len(seen) == 3
+
+    # 3) 타 호스트·내부 IP·스킴 다운그레이드·인증 정보 리다이렉트는 절대 추적하지 않는다.
+    for unsafe_loc in (
+        "https://evil.example/secret",
+        "http://127.0.0.1:8080/internal",
+        "http://pobb.in/AbCd_1234/raw",
+        "https://user:pass@pobb.in/AbCd_1234/raw",
+        "//evil.example/secret",
+    ):
+        seen = install_transport(
+            lambda _req, _n, loc=unsafe_loc: httpx.Response(
+                302, headers={"Location": loc}
+            )
+        )
+        with pytest.raises(WebInputError) as blocked:
+            asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234"))
+        assert blocked.value.status_code == 502
+        assert len(seen) == 1, unsafe_loc
+
+    # 4) 404/410은 절대 재시도하지 않고, 429는 503 upstream_rate_limited(재시도 없음)로 분류한다.
+    seen = install_transport(lambda _req, _n: httpx.Response(410))
+    with pytest.raises(WebInputError) as gone:
+        asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234"))
+    assert (gone.value.code, gone.value.status_code) == ("upstream_fetch_failed", 502)
+    assert gone.value.params == {"provider": "pobb.in", "upstreamStatus": 410}
+    assert len(seen) == 1
+
+    seen = install_transport(lambda _req, _n: httpx.Response(429))
+    with pytest.raises(WebInputError) as limited:
+        asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234"))
+    assert (limited.value.code, limited.value.status_code) == (
+        "upstream_rate_limited",
+        503,
+    )
+    assert limited.value.params == {"provider": "pobb.in", "upstreamStatus": 429}
+    assert len(seen) == 1
+
+    # 5) 5xx 및 일시적 네트워크 오류는 최대 1회 재시도 후 복구되면 성공한다.
+    seen = install_transport(
+        lambda _req, n: (
+            httpx.Response(503) if n == 1 else ok_response(b"eNrRetryOk")
+        )
+    )
+    assert asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234")) == "eNrRetryOk"
+    assert len(seen) == 2
+
+    def transient_connect(req: httpx.Request, n: int) -> httpx.Response:
+        if n == 1:
+            raise httpx.ConnectError("temporary reset", request=req)
+        return ok_response(b"eNrRecovered")
+
+    seen = install_transport(transient_connect)
+    assert asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd_1234")) == "eNrRecovered"
+    assert len(seen) == 2
+
+    # 6) /api/sessions/import 경유 시 404는 client_error/upstream_not_found, 429는 capacity_busy/upstream_rate_limited로 로깅한다.
+    import sqlite3
+    from contextlib import closing
+
+    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+        install_transport(lambda _req, _n: httpx.Response(404))
+        r404 = client.post(
+            "/api/sessions/import", json={"url": "https://pobb.in/AbCd_1234"}
+        )
+        assert r404.status_code == 502
+        assert r404.json()["code"] == "upstream_fetch_failed"
+        assert r404.json()["params"] == {"provider": "pobb.in", "upstreamStatus": 404}
+
+        install_transport(lambda _req, _n: httpx.Response(429))
+        r429 = client.post(
+            "/api/sessions/import", json={"url": "https://pobb.in/AbCd_1234"}
+        )
+        assert r429.status_code == 503
+        assert r429.json()["code"] == "upstream_rate_limited"
+        assert r429.json()["params"] == {"provider": "pobb.in", "upstreamStatus": 429}
+
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT level, category, code, status_code, detail_json "
+            "FROM error_logs WHERE feature = 'import' ORDER BY id"
+        ).fetchall()
+    assert len(rows) == 2
+    assert rows[0][:4] == ("warn", "client_error", "upstream_not_found", 502)
+    assert json.loads(rows[0][4])["upstreamStatus"] == 404
+    assert rows[1][:4] == ("warn", "capacity_busy", "upstream_rate_limited", 503)
+    assert json.loads(rows[1][4])["upstreamStatus"] == 429

@@ -32,7 +32,7 @@ export const KO_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.attachFile": ".xml / .txt / .build 첨부",
   "hero.newPoe1Build": "PoE 1 새 빌드",
   "hero.newPoe2Build": "PoE 2 새 빌드",
-  "hero.placeholder": "PoB 공유코드 · pobb.in / Maxroll / poe.ninja 링크 · XML · .build 붙여넣기 (PoE 1 · 2)",
+  "hero.placeholder": "PoB 공유코드 · pobb.in / Maxroll / poe.ninja /pob/ 링크 · XML · .build 붙여넣기 (PoE 1 · 2)",
   "hero.clearInput": "입력 지우기",
   "hero.recentBuilds": "최근 작업한 빌드",
   "hero.myBuilds": "내 계정 빌드",
@@ -55,7 +55,7 @@ export const KO_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.resumeBuild": "{name} 이어서 열기",
   "hero.recentHint": "클릭 시 이전 세션 또는 로컬 백업에서 바로 이어서 열립니다",
   "hero.engineVersionsAria": "원본 PoB 엔진 버전",
-  "hero.footerEngine": "로컬 Path of Building 1 & 2 실측 계산 엔진 기반 · 공유코드 / XML / .build / pobb.in · Maxroll · poe.ninja 자동 판별",
+  "hero.footerEngine": "로컬 Path of Building 1 & 2 실측 계산 엔진 기반 · 공유코드 / XML / .build / pobb.in · Maxroll · poe.ninja(/pob/) 자동 판별",
   "hero.privacy": "개인정보처리방침",
   "hero.terms": "이용약관",
   "hero.dropTitle": "여기에 PoB .xml / .txt / .build 파일을 놓으세요",
@@ -299,7 +299,7 @@ export const KO_COMMON_MESSAGES: Readonly<Record<string, string>> = {
     "PoB 공유코드(eNr...), XML 또는 PoE 2 인게임 .build JSON을 여기에 붙여넣으세요...",
   "import.emptyCodeError": "PoB 공유코드, XML 또는 .build JSON을 붙여넣으세요.",
   "import.emptyUrlError":
-    "pobb.in, Maxroll(/poe2/pob), poe.ninja, pob.codes 또는 웹 공유 링크를 입력하세요.",
+    "pobb.in, Maxroll(/poe2/pob), poe.ninja(/pob/), pob.codes 또는 웹 공유 링크를 입력하세요.",
   "import.dropzoneTitle":
     "여기에 PoB .xml, .txt 또는 인게임 .build 파일을 드래그하거나 클릭해 선택하세요",
   "import.dropzoneHint":

@@ -13,8 +13,8 @@ def count_flattened_items(xml_text: str) -> tuple[int, int]:
     """(줄바꿈이 사라진 아이템 수, 전체 아이템 수)를 센다.
 
     decode_build를 통과한 XML(문서 형식 선언 없음)을 받는다. PoB 아이템 텍스트는
-    "Rarity:" 줄 다음 줄들에 이름과 베이스가 온다. "Rarity:"로 시작하는데 한 줄뿐이면
-    PoB가 베이스 줄을 찾지 못해 그 아이템을 버린다(한 줄 입력칸에 붙여넣으면 줄바꿈이 공백이 된다).
+    선택적인 "Item Class:" 줄과 "Rarity:" 줄 다음에 이름과 베이스가 온다.
+    이 헤더와 본문이 한 줄로 합쳐지면 PoB가 베이스 줄을 찾지 못해 아이템을 버린다.
     """
     items = ElementTree.fromstring(xml_text).find("Items")
     if items is None:
@@ -23,7 +23,11 @@ def count_flattened_items(xml_text: str) -> tuple[int, int]:
     flattened = 0
     for item in entries:
         text = (item.text or "").strip()
-        if text.startswith("Rarity:") and "\n" not in text and "\r" not in text:
+        if (
+            text.startswith(("Rarity:", "Item Class:"))
+            and "\n" not in text
+            and "\r" not in text
+        ):
             flattened += 1
     return flattened, len(entries)
 

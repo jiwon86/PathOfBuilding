@@ -43,11 +43,13 @@ from starlette.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    PlainTextResponse,
     Response,
     StreamingResponse,
 )
-from starlette.routing import Mount, Route
+from starlette.routing import Match, Mount, Route, get_route_path
 from starlette.staticfiles import StaticFiles
+from starlette.types import Scope
 
 from pob_ai.diagnose import diagnose
 from pob_ai.engine import (
@@ -72,7 +74,12 @@ from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
 from .admin_craft_usage import CRAFT_COUNT_MAX, CRAFT_EVENTS, CRAFT_GAMES
 from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
-from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
+from .admin_error_logs import (
+    EmptyWeaponSwapTracker,
+    detect_import_anomalies,
+    main_hand_slot_for_weapon_set,
+    resolve_calculation_weapon_set,
+)
 from .build_import_checks import ensure_item_lines_intact
 from .admin_update_watch import RemoteUpdateMonitor
 from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
@@ -651,6 +658,17 @@ def _group_weapon_sets_body(body: dict[str, Any]) -> list[int]:
     return sets
 
 
+class _SpaFallbackRoute(Route):
+    """SPA 와일드카드 라우트가 `/api` 및 `/api/*` 경로를 부분 매칭해 405를 만들지 않도록 제외한다."""
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope["type"] == "http":
+            route_path = get_route_path(scope)
+            if route_path == "/api" or route_path.startswith("/api/"):
+                return Match.NONE, {}
+        return super().matches(scope)
+
+
 def _error_response(
     message: str,
     status_code: int = 400,
@@ -674,7 +692,16 @@ def _error_response(
     )
 
 
-def _session_not_found_response() -> JSONResponse:
+def _session_not_found_response(request: Request | None = None) -> JSONResponse:
+    if request is not None:
+        _set_error_log(
+            request,
+            category="client_error",
+            level="warn",
+            code="session_not_found",
+            message="세션을 찾을 수 없습니다",
+            session_id=request.path_params.get("sid"),
+        )
     return _error_response("세션을 찾을 수 없습니다", 404, code="session_not_found")
 
 
@@ -798,6 +825,23 @@ def _server_busy_response(
     )
 
 
+def _classify_build_load_reason(message: str | None) -> str:
+    """build_load_failed(400) 원문 예외에서 원문 XML/개인정보 없이 안전한 사유 코드만 추출한다."""
+    low = (message or "").lower()
+    if "targets game version" in low or "targetversion" in low:
+        return "target_version_mismatch"
+    if "tree version" in low or "treeversion" in low or "treedata" in low:
+        return "unknown_tree_version"
+    if (
+        "parse" in low
+        or "xml" in low
+        or "malformed" in low
+        or "unclosed" in low
+    ):
+        return "xml_parse_error"
+    return "other"
+
+
 def _classify_safe_exception(exc: Exception) -> tuple[str, str, str]:
     """예외 원문을 그대로 노출하지 않고 허용된 안전 오류 분류(category, code, 고정 설명)로 변환한다."""
     if isinstance(exc, EngineCommandError):
@@ -901,6 +945,21 @@ def _classify_safe_exception(exc: Exception) -> tuple[str, str, str]:
             "빌드 저장소를 사용할 수 없습니다",
         )
     if isinstance(exc, WebInputError):
+        if exc.code == "upstream_rate_limited":
+            return (
+                "capacity_busy",
+                "upstream_rate_limited",
+                "외부 빌드 제공처 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요",
+            )
+        if exc.code == "upstream_fetch_failed" and exc.params.get("upstreamStatus") in (
+            404,
+            410,
+        ):
+            return (
+                "client_error",
+                "upstream_not_found",
+                "외부 빌드 링크를 찾을 수 없거나 만료되었습니다",
+            )
         if exc.status_code >= 500:
             return (
                 "server_error",
@@ -931,12 +990,29 @@ def _exception_error_response(
     params = None
     details = None
     if isinstance(exc, WebInputError):
-        status_code, message, params = exc.status_code, exc.public_message, exc.params
+        status_code, code, message, params = (
+            exc.status_code,
+            exc.code,
+            exc.public_message,
+            exc.params,
+        )
         if feature == "item_equip":
             log_code = "equip_failed"
+        extra_detail = {
+            key: exc.params[key]
+            for key in ("kind", "upstreamStatus")
+            if key in exc.params
+        }
+        if extra_detail:
+            detail = {**(detail or {}), **extra_detail}
     elif category == "server_error":
         status_code = 500 if isinstance(exc, EngineError) else 503
     elif isinstance(exc, EngineCommandError):
+        if code == "build_load_failed":
+            detail = {
+                **(detail or {}),
+                "reasonCategory": _classify_build_load_reason(exc.message),
+            }
         if delegated:
             message = "아이템을 비교할 수 없습니다"
         elif code not in {"build_load_failed", "invalid_item_base"}:
@@ -949,26 +1025,27 @@ def _exception_error_response(
     if status_code >= 500:
         trace_id = get_error_trace_id(request)
         detail = {**(detail or {}), "traceId": trace_id}
-        lua_site = None
-        if isinstance(exc, EngineCommandError) and exc.message:
-            site_match = re.search(r"([A-Za-z0-9_./\\-]+\.lua:\d+)", exc.message)
-            if site_match:
-                lua_site = site_match.group(1)
-        # 원문·클립보드 텍스트 없이 추적 ID와 안전 위치 정보만 컨테이너 로그에 남긴다.
-        _LOG.error(
-            "api_5xx trace=%s code=%s path=%s game=%s exc=%s engine_code=%s lua_site=%s",
-            trace_id,
-            log_code,
-            request.url.path,
-            game or "-",
-            type(exc).__name__,
-            exc.code if isinstance(exc, EngineCommandError) else "-",
-            lua_site or "-",
-        )
+        if category == "server_error":
+            lua_site = None
+            if isinstance(exc, EngineCommandError) and exc.message:
+                site_match = re.search(r"([A-Za-z0-9_./\\-]+\.lua:\d+)", exc.message)
+                if site_match:
+                    lua_site = site_match.group(1)
+            # 원문·클립보드 텍스트 없이 추적 ID와 안전 위치 정보만 컨테이너 로그에 남긴다.
+            _LOG.error(
+                "api_5xx trace=%s code=%s path=%s game=%s exc=%s engine_code=%s lua_site=%s",
+                trace_id,
+                log_code,
+                request.url.path,
+                game or "-",
+                type(exc).__name__,
+                exc.code if isinstance(exc, EngineCommandError) else "-",
+                lua_site or "-",
+            )
     _set_error_log(
         request,
         category=category,
-        level="error" if status_code >= 500 else "warn",
+        level="error" if category == "server_error" else "warn",
         code=log_code,
         message=log_message,
         game=game,
@@ -1625,7 +1702,7 @@ def create_app(
                 try:
                     session = await asyncio.to_thread(sessions.get, sid)
                 except KeyError:
-                    return _session_not_found_response()
+                    return _session_not_found_response(request)
                 game = session.game
             else:
                 game = _parse_game(body["game"])
@@ -1651,7 +1728,7 @@ def create_app(
                 try:
                     equipped, level, revision = await asyncio.to_thread(read_slot)
                 except KeyError:
-                    return _session_not_found_response()
+                    return _session_not_found_response(request)
                 result = await asyncio.to_thread(
                     rules.import_item,
                     equipped.get("raw") or "",
@@ -2425,7 +2502,7 @@ def create_app(
                 response.headers["Vary"] = "Cookie"
             return response
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineError as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2458,7 +2535,7 @@ def create_app(
         except UserBuildLimitExceeded as exc:
             return _build_limit_response(exc)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2468,7 +2545,7 @@ def create_app(
             sessions.get_ownership, sid
         )
         if not exists:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         if owner_uid is not None:
             current_user = await auth.resolve_user(request)
             if current_user is None or not secrets.compare_digest(
@@ -2485,7 +2562,7 @@ def create_app(
                 return _read_only_response()
         closed = await asyncio.to_thread(sessions.close_session, sid)
         if not closed:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         return JSONResponse({"deleted": True})
 
     async def list_my_builds_ep(request: Request) -> JSONResponse:
@@ -2526,7 +2603,7 @@ def create_app(
         except UserBuildLimitExceeded as exc:
             return _build_limit_response(exc)
         if status == "not_found":
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         if status == "forbidden":
             return _read_only_response()
         return JSONResponse(
@@ -2553,7 +2630,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2585,7 +2662,7 @@ def create_app(
 
             return JSONResponse(await asyncio.to_thread(_do))
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineError as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2599,7 +2676,7 @@ def create_app(
             )
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2620,7 +2697,7 @@ def create_app(
                 cache_control="no-store",
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineError as exc:
             return _exception_error_response(
                 exc,
@@ -2662,7 +2739,10 @@ def create_app(
                 body, "activeWeaponSet", minimum=1, nullable=False
             )
 
+            prev_active_weapon_set: int | None = None
+
             def apply(e: Engine) -> None:
+                nonlocal prev_active_weapon_set
                 if "className" in body or "ascendancy" in body or "bloodline" in body:
                     cur = e.summary()
                     next_class = str(body.get("className", cur["className"]))
@@ -2683,6 +2763,7 @@ def create_app(
                 if "level" in body:
                     e.set_level(int(body["level"]))
                 if active_weapon_set is not None:
+                    prev_active_weapon_set = e.summary().get("activeWeaponSet")
                     e.set_weapon_set(active_weapon_set)
                 if name is not None:
                     e.set_name(name)
@@ -2696,17 +2777,38 @@ def create_app(
                 apply,
                 body.get("expectedRevision"),
             )
-            if active_weapon_set is not None:
+            if (
+                active_weapon_set is not None
+                and prev_active_weapon_set != active_weapon_set
+            ):
                 try:
                     slots = state.get("slots") if isinstance(state, dict) else None
                     if isinstance(slots, list):
-                        w1 = next(
-                            (
-                                s
-                                for s in slots
-                                if isinstance(s, dict) and s.get("name") == "Weapon 1"
-                            ),
-                            None,
+                        slot_map = {
+                            str(s.get("name")): s.get("item")
+                            for s in slots
+                            if isinstance(s, dict) and s.get("name")
+                        }
+                        summary_map = (
+                            state.get("summary")
+                            if isinstance(state.get("summary"), dict)
+                            else {}
+                        )
+                        active_ws = (
+                            summary_map.get("activeWeaponSet")
+                            if type(summary_map.get("activeWeaponSet")) is int
+                            else active_weapon_set
+                        )
+                        calc_ws = resolve_calculation_weapon_set(summary_map)
+                        active_slot = main_hand_slot_for_weapon_set(active_ws)
+                        calc_slot = main_hand_slot_for_weapon_set(calc_ws)
+                        active_empty = (
+                            active_slot in slot_map and slot_map[active_slot] is None
+                        )
+                        calc_empty = (
+                            (calc_slot in slot_map and slot_map[calc_slot] is None)
+                            if calc_slot in slot_map
+                            else active_empty
                         )
                         equipped_cnt = sum(
                             1
@@ -2721,20 +2823,17 @@ def create_app(
                             and s.get("item") is not None
                             for s in slots
                         )
+                        # 전환된 활성 세트와 실제 계산 세트의 주무기가 모두 비어 있을 때만
+                        # 빈 주무기 반복 전환 이상으로 기록한다(active=1, calc=3 등 오탐 방지).
                         if (
-                            w1 is not None
-                            and w1.get("item") is None
+                            active_empty
+                            and calc_empty
                             and (equipped_cnt >= 5 or has_other_w)
                         ):
                             toggles = empty_weapon_swap_tracker.record_toggle(
                                 session.session_id
                             )
                             if toggles is not None:
-                                summary_map = (
-                                    state.get("summary")
-                                    if isinstance(state.get("summary"), dict)
-                                    else {}
-                                )
                                 await asyncio.to_thread(
                                     analytics.record_error_log,
                                     level="warn",
@@ -2748,10 +2847,11 @@ def create_app(
                                     country=limits.country(request),
                                     mobile=is_mobile_request(request),
                                     session_id=session.session_id,
-                                    message="주무기(Weapon 1)가 빈 상태에서 무기 세트 반복 전환 감지",
+                                    message=f"주무기({active_slot})가 빈 상태에서 무기 세트 반복 전환 감지",
                                     detail={
                                         "toggles": toggles,
-                                        "activeWeaponSet": active_weapon_set,
+                                        "activeWeaponSet": active_ws,
+                                        "calculationWeaponSet": calc_ws,
                                         "equippedCount": equipped_cnt,
                                         "className": summary_map.get("className"),
                                         "ascendancy": summary_map.get(
@@ -2763,7 +2863,7 @@ def create_app(
                     _LOG.exception("Could not record empty weapon swap anomaly")
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2797,7 +2897,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2862,7 +2962,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -2874,7 +2974,7 @@ def create_app(
                 sessions.get, request.path_params["sid"], touch=False
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         try:
             query = request.query_params
             node_id = int(query.get("nodeId", ""))
@@ -2910,6 +3010,7 @@ def create_app(
             )
 
     async def allocate_node_ep(request: Request) -> JSONResponse:
+        session: WebSession | None = None
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
@@ -2948,9 +3049,15 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400, request=request)
+            return _exception_error_response(
+                exc,
+                400,
+                request=request,
+                game=session.game if session is not None else None,
+                session_id=request.path_params.get("sid"),
+            )
 
     async def tree_batch_ep(request: Request) -> JSONResponse:
         try:
@@ -2971,7 +3078,7 @@ def create_app(
             if denied := _require_session_owner(request, session):
                 return denied
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
 
         def apply(engine: Engine) -> None:
             engine.apply_tree_batch(ops)
@@ -2987,6 +3094,7 @@ def create_app(
         return JSONResponse(state)
 
     async def deallocate_node_ep(request: Request) -> JSONResponse:
+        session: WebSession | None = None
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
@@ -3005,9 +3113,15 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400, request=request)
+            return _exception_error_response(
+                exc,
+                400,
+                request=request,
+                game=session.game if session is not None else None,
+                session_id=request.path_params.get("sid"),
+            )
 
     async def update_skills_ep(request: Request) -> JSONResponse:
         session: WebSession | None = None
@@ -3037,7 +3151,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(
                 exc,
@@ -3049,6 +3163,7 @@ def create_app(
             )
 
     async def gem_tooltip_ep(request: Request) -> JSONResponse:
+        session: WebSession | None = None
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             query = request.query_params
@@ -3081,9 +3196,15 @@ def create_app(
                 await asyncio.to_thread(_do), headers={"Cache-Control": "no-store"}
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400, request=request)
+            return _exception_error_response(
+                exc,
+                400,
+                request=request,
+                game=session.game if session is not None else None,
+                session_id=request.path_params.get("sid"),
+            )
 
     async def compatible_supports_ep(request: Request) -> JSONResponse:
         try:
@@ -3107,7 +3228,7 @@ def create_app(
                 await asyncio.to_thread(_do), headers={"Cache-Control": "no-store"}
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3151,7 +3272,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(
                 exc,
@@ -3193,7 +3314,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(
                 exc,
@@ -3213,7 +3334,7 @@ def create_app(
                 await asyncio.to_thread(sessions.slot_detail, session, slot)
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineError as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3226,7 +3347,7 @@ def create_app(
                 await asyncio.to_thread(sessions.slot_bases, session, slot)
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineError as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3245,7 +3366,7 @@ def create_app(
 
             return JSONResponse(await asyncio.to_thread(read))
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineCommandError as exc:
             return _exception_error_response(
                 exc, 404 if exc.code == "invalid_argument" else 400, request=request
@@ -3481,7 +3602,7 @@ def create_app(
                 raise OverlayError(
                     "build_unavailable", "빌드를 사용할 수 없습니다", 403
                 ) from None
-            response = _session_not_found_response()
+            response = _session_not_found_response(request)
         except HistoryConflict as exc:
             _set_error_log(
                 request,
@@ -3560,7 +3681,7 @@ def create_app(
         except WebInputError as exc:
             response = _error_response(str(exc), code="invalid_argument")
         except KeyError:
-            response = _session_not_found_response()
+            response = _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             response = _exception_error_response(exc, request=request, feature=feature)
         response.headers["Cache-Control"] = "no-store"
@@ -3696,7 +3817,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError, DbUnavailableError) as exc:
             if is_craft and isinstance(exc, WebInputError):
                 _set_error_log(
@@ -3742,7 +3863,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3768,7 +3889,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3779,7 +3900,7 @@ def create_app(
                 await asyncio.to_thread(sessions.character_runes, session, choices=True)
             )
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3811,7 +3932,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3846,7 +3967,7 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3867,7 +3988,7 @@ def create_app(
             result = await asyncio.to_thread(validate)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3884,7 +4005,7 @@ def create_app(
                 result["tooltipKo"] = korean_config_tooltip(result["tooltip"])
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineCommandError as exc:
             return _exception_error_response(
                 exc, 404 if exc.code == "invalid_argument" else 400, request=request
@@ -3902,7 +4023,7 @@ def create_app(
 
             return JSONResponse(await asyncio.to_thread(_do))
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -3925,7 +4046,7 @@ def create_app(
             )
             return JSONResponse(payload, headers={"Cache-Control": "no-store"})
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except EngineError as exc:
             return _exception_error_response(exc, request=request)
         except (InvalidDbIdError, ValueError) as exc:
@@ -3962,7 +4083,7 @@ def create_app(
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
 
         def answer() -> dict[str, Any]:
             with sessions.use_engine(session) as engine:
@@ -4080,7 +4201,7 @@ def create_app(
         except RecommendQueueClosed as exc:
             return _error_response(str(exc), 503)
         except KeyError:
-            return _session_not_found_response()
+            return _session_not_found_response(request)
         except (WebInputError, LadderError, EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400, request=request)
 
@@ -4526,7 +4647,8 @@ def create_app(
             )
 
         routes.append(Route("/", spa_index, methods=["GET"]))
-        routes.append(Route("/{path:path}", spa_index, methods=["GET"]))
+        # SPA 와일드카드가 /api/*를 부분 매칭해 비-GET 미존재 경로에 405를 반환하지 않도록 제외한다.
+        routes.append(_SpaFallbackRoute("/{path:path}", spa_index, methods=["GET"]))
 
     middleware = [
         Middleware(_SafeGZipMiddleware, minimum_size=1024, compresslevel=5),
@@ -4614,11 +4736,19 @@ def create_app(
             )
         return await overlay_error(request, exc)
 
+    async def not_found_error(request: Request, _exc: Exception) -> Response:
+        # 미존재 /api/* 경로는 메서드와 무관하게 404 JSON으로 통일하고 bot_probe 분류 신호를 남긴다.
+        if request.url.path == "/api" or request.url.path.startswith("/api/"):
+            request.state.unknown_api_route = True
+            return _error_response("경로를 찾을 수 없습니다", 404)
+        return PlainTextResponse("Not Found", status_code=404)
+
     app = Starlette(
         routes=routes,
         middleware=middleware,
         lifespan=lifespan,
         exception_handlers={
+            404: not_found_error,
             CraftRulesUnavailable: craft_rules_error,
             OverlayError: handle_overlay_error,
             JsonBodyError: invalid_body,

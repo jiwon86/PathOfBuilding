@@ -1,4 +1,4 @@
-import type { GameCatalogue, GameId, SkillGemPatch, SkillGroup } from "./types";
+import type { GameCatalogue, GameId, GemEntry, SkillGemPatch, SkillGroup } from "./types";
 
 export function canAddActiveGem(gem: GameCatalogue["gems"][number], game: GameId, characterLevel: number) {
   if (gem.support || gem.fromItem || gem.fromTree) return false;
@@ -39,9 +39,31 @@ export type SkillRequestProblem =
   | { kind: "empty_group"; group: number; label: string };
 
 function firstUnresolvedGem(group: SkillGroup, gems: SkillGroup["gems"]): SkillRequestProblem | null {
-  // PoB는 젬을 찾지 못하거나 쓸 수 없을 때만 errMsg를 남기고, 엔진은 errMsg가 있는 젬이 든 그룹을 거절한다.
-  const broken = gems.find((gem) => typeof gem.error === "string" && gem.error.length > 0);
-  return broken ? { kind: "unresolved_gem", group: group.index, gemName: broken.name, error: broken.error ?? "" } : null;
+  for (const gem of gems) {
+    // PoB가 젬을 찾지 못하거나 쓸 수 없을 때 errMsg를 남긴 경우
+    if (typeof gem.error === "string" && gem.error.length > 0) {
+      return { kind: "unresolved_gem", group: group.index, gemName: gem.name, error: gem.error };
+    }
+    // PoB2 SkillsTab.lua가 errMsg 없이 빈 이름으로 남긴 미해석 젬
+    if (!gem.name || !gem.name.trim()) {
+      return {
+        kind: "unresolved_gem",
+        group: group.index,
+        gemName: gem.name ?? "",
+        error: "Empty gem name",
+      };
+    }
+    // 사용자 그룹(!group.source)에 skillId 전용 스킬 등 gemData 없는 항목(isGem === false)이 들어 있는 경우
+    if (!group.source && gem.isGem === false) {
+      return {
+        kind: "unresolved_gem",
+        group: group.index,
+        gemName: gem.name,
+        error: `Unresolved non-gem skill '${gem.name}'`,
+      };
+    }
+  }
+  return null;
 }
 
 /** 스킬 일괄 저장(PUT)이 보낼 사용자 그룹 가운데 엔진이 거절할 첫 그룹을 찾는다. 부여 그룹은 보내지 않으므로 보지 않는다. */
@@ -76,4 +98,40 @@ export function newSkillGroupPatch(groups: SkillGroup[], name: string, level?: n
     group: groups.length + 1, index: 1, name, support: false,
     ...(level === undefined ? {} : { level }), quality, enabled: true,
   };
+}
+
+/**
+ * 젬의 자연 최대 레벨(maxLevel)에 맞춰 레벨 입력 상한과 빠른 프리셋 버튼 목록을 계산한다.
+ * PoE 1 Enlighten/Empower(3), Awakened(4~5), Brand Recall(6), Portal(1) 등에서
+ * 존재하지 않는 레벨(18/20/21)을 보내 PATCH /skills/gem 400이 발생하는 것을 막는다.
+ */
+export function resolveGemLevelControls(
+  gem: Pick<GemEntry, "level" | "tooltip">,
+  catalogueMaxLevel?: number | null,
+): { maxLevel: number; presets: number[] } {
+  const rawMax = gem.tooltip?.maxLevel ?? catalogueMaxLevel;
+  const naturalMax =
+    typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 1
+      ? Math.floor(rawMax)
+      : null;
+  const currentLevel =
+    typeof gem.level === "number" && Number.isFinite(gem.level) && gem.level >= 1
+      ? Math.floor(gem.level)
+      : 1;
+
+  if (naturalMax === null) {
+    return { maxLevel: Math.max(30, currentLevel), presets: [1, 18, 20, 21] };
+  }
+  if (naturalMax === 1) {
+    return { maxLevel: Math.max(1, currentLevel), presets: [1] };
+  }
+  if (naturalMax < 20) {
+    // 최대 레벨이 20 미만인 젬은 타락(+1)까지만 안전하게 허용한다(예: Enlighten 3→4, Awakened 5→6).
+    const safeMax = naturalMax + 1;
+    const presets = Array.from(new Set([1, naturalMax, safeMax])).sort((a, b) => a - b);
+    return { maxLevel: Math.max(safeMax, currentLevel), presets };
+  }
+  const safeMax = Math.max(30, naturalMax + 1, currentLevel);
+  const presets = [1, 18, 20, 21].filter((lv) => lv <= safeMax);
+  return { maxLevel: safeMax, presets };
 }

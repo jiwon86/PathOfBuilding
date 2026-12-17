@@ -144,6 +144,48 @@ def test_invalid_items_and_slots_are_rejected_without_changes(engine: Engine) ->
     assert "item" not in engine.get_item("Helmet")
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Item Class: Gloves",
+        "Rarity: RARE\nIron Grasp\nStocky Mitts\n{ Prefix Modifier",
+        "Rarity: RARE\nIron Grasp\nStocky Mitts\nSpirit: 25",
+        "Rarity: RARE\nIron Grasp\nStocky Mitts\nCharm Slots: 2",
+    ],
+)
+def test_poe2_invalid_item_headers_preserve_equipment(
+    poe2_engine: Engine, raw: str
+) -> None:
+    engine = poe2_engine
+    engine.equip("Gloves", raw="Rarity: NORMAL\nStocky Mitts")
+    before = engine.save_xml()
+    with pytest.raises(EngineCommandError) as rejected:
+        engine.equip("Gloves", raw=raw)
+    assert rejected.value.code == "invalid_item"
+    assert engine.save_xml() == before
+
+
+def test_poe2_custom_item_name_is_literal_and_unknown_stats_stay_visible(
+    poe2_engine: Engine,
+) -> None:
+    raw = "Item Class:  Gloves\nRarity: RARE\nDoom 10% Hand\nStocky Mitts\nDoom: 10%\nDoom: 5%"
+    item = poe2_engine.preview_item(raw, "Gloves")["item"]
+    assert item["title"] == "Doom 10% Hand"
+    assert item["unsupportedLines"] == ["Doom: 5%"]
+
+
+def test_poe2_native_item_properties_and_advanced_copy(poe2_engine: Engine) -> None:
+    for slot, base, properties in (
+        ("Weapon 1", "Rattling Sceptre", "Spirit: 100"),
+        ("Belt", "Rawhide Belt", "Charm Slots: 1\nImplicits: 1\nHas 1 Charm Slot"),
+    ):
+        poe2_engine.equip(slot, raw=f"Rarity: NORMAL\n{base}\n{properties}")
+        assert properties.splitlines()[0] in poe2_engine.get_item(slot)["item"]["raw"]
+    raw = "Rarity: RARE\nIron Grasp\nStocky Mitts\n{ Prefix Modifier }\n+12 to maximum Life"
+    item = poe2_engine.preview_item(raw, "Gloves")["item"]
+    assert "+12 to maximum Life" in item["explicits"]
+
+
 def test_replacing_items_does_not_pile_them_up(engine: Engine) -> None:
     for title in ("Kaom's Heart", "Tabula Rasa", "Kaom's Heart", "Tabula Rasa"):
         engine.equip("Body Armour", unique=title)

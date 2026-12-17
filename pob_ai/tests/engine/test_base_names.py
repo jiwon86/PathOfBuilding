@@ -83,7 +83,10 @@ def test_poe2_a_shared_name_alone_is_refused_with_the_names_to_choose_from(
 
 
 @needs_pob2
-def test_poe2_exceptional_base_survives_native_xml_and_preview(poe2: Engine) -> None:
+@pytest.mark.parametrize("prefix", ["Exceptional", "Exceptional Superior"])
+def test_poe2_exceptional_base_survives_native_xml_and_preview(
+    poe2: Engine, prefix: str
+) -> None:
     raw = (
         "Rarity: RARE\nIron Grasp\nStocky Mitts\nQuality: 24\n"
         "Sockets: S S\nImplicits: 0\n+32 to maximum Life"
@@ -91,32 +94,42 @@ def test_poe2_exceptional_base_survives_native_xml_and_preview(poe2: Engine) -> 
     poe2.equip("Gloves", raw=raw)
     expected = poe2.get_item("Gloves")["item"]
     assert expected["quality"] == 24 and expected["runeSockets"] == 2
-    xml = poe2.save_xml().replace("Stocky Mitts", "Exceptional Stocky Mitts")
+    decorated = f"{prefix} Stocky Mitts"
+    xml = poe2.save_xml().replace("Stocky Mitts", decorated)
     poe2.load_xml(xml)
     assert poe2.get_item("Gloves")["item"]["raw"] == expected["raw"]
     saved = poe2.save_xml()
-    assert "Exceptional Stocky Mitts" not in saved
+    assert decorated not in saved
     poe2.load_xml(saved)
     assert poe2.get_item("Gloves")["item"]["raw"] == expected["raw"]
-    copied = "Item Class: Gloves\n" + raw.replace(
-        "Stocky Mitts", "Exceptional Stocky Mitts"
-    )
+    copied = "Item Class: Gloves\n" + raw.replace("Stocky Mitts", decorated)
     preview = poe2.preview_item(copied, "Gloves")["item"]
     for field in ("baseName", "quality", "runeSockets", "explicits"):
         assert preview[field] == expected[field]
 
 
 @needs_pob2
-def test_poe2_exceptional_requires_the_entire_native_base(poe2: Engine) -> None:
+@pytest.mark.parametrize("label", ["Exceptional", "Exceptional Superior"])
+def test_poe2_exceptional_requires_the_entire_native_base(
+    poe2: Engine, label: str
+) -> None:
     for prefix in ("Runeforged", "Runemastered"):
         base = f"{prefix} Stocky Mitts"
-        raw = f"Rarity: RARE\nExceptional Grasp\nExceptional {base}"
+        raw = f"Rarity: RARE\nExceptional Grasp\n{label} {base}"
         preview = poe2.preview_item(raw, "Gloves")["item"]
         assert preview["baseName"] == base
         assert preview["title"] == "Exceptional Grasp"
         with pytest.raises(EngineCommandError) as refused:
             poe2.preview_item(raw.replace("Stocky Mitts", "Ruby Ring"), "Ring 1")
         assert refused.value.code == "invalid_item"
+
+
+@needs_pob2
+def test_poe2_exceptional_does_not_strip_repeated_superior(poe2: Engine) -> None:
+    raw = "Rarity: RARE\nIron Grasp\nExceptional Superior Superior Stocky Mitts"
+    with pytest.raises(EngineCommandError) as refused:
+        poe2.preview_item(raw, "Gloves")
+    assert refused.value.code == "invalid_item"
 
 
 @needs_pob2

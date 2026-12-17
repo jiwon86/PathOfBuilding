@@ -29,6 +29,7 @@ Large read-only comparisons can use additional workers.
 | `lua/offhand.lua` | What an off hand may hold next to its main hand (`slotMeta`), and the off hands as a main-hand or weapon-keystone change really leaves them, for what-ifs. |
 | `lua/poe2_weapon_set3.lua`, `lua/poe2_weapon_set3_{items,tree,skills,calc}.lua` | PoE 2 only: Manifold Master's third weapon set, through anchored changes to PoB2's sources at start-up (see "Differences" below). |
 | `lua/poe2_release_tree.lua`, `lua/data/poe2_1_0.lua` | PoE 2 only: what PoB2's 1_0 release tree lacks, from GGG's tree export (see "Differences" below). |
+| `lua/poe2_item_parser.lua` | PoE 2 only: validation in the native clipboard and XML item parser. |
 | `lua/poe2_1_0_ascendancies.lua` | PoE 2 only: 1.0 ascendancy lines PoB2 does not parse yet, retired line by line once its parser reads them (see "Differences" below). |
 
 Nothing outside this package may know that the engine is Lua, a process, or JSON.
@@ -115,7 +116,7 @@ All in `lua/boot.lua`, each with its reason next to it:
 - The timeless jewel loader is called with its "do not cache" flag, so workers never write
   `src/Data/TimelessJewelData/*.bin`.
 
-PoE 2 workers also start through three patches of their own, chained in `lua/boot.lua`. They wrap
+PoE 2 workers also start through patches of their own, chained in `lua/boot.lua`. They wrap
 `loadfile` only while PoB starts, never write a file under `src/`, and step aside once PoB2 has
 what they add:
 
@@ -128,6 +129,9 @@ what they add:
   `applyToArmour`, `sinister`, from GGG's tree export in `lua/data/poe2_1_0.lua`) only where the
   individual node has no native value, and gives the Duelist and the Shadow unarmed attacks if PoB2 has none
   (`completeWeapons`).
+- `poe2_item_parser.lua` rejects truncated class and advanced modifier lines and checks local
+  Spirit and Charm Slots against the resolved base before arithmetic. It compares custom name
+  fragments literally. Each change requires a unique match in `Classes/Item.lua` at startup.
 - `poe2_1_0_ascendancies.lua` supplies Manifold Master's martial weapon requirement reduction
   and free mastery when the native modifier cache marks them unsupported. It also handles Expert
   Planning's "+1 Cooldown Use" for non-instant skills with a cooldown, and Way of the Stonefist's

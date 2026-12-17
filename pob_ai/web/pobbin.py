@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import zlib
 
 import httpx
@@ -30,7 +31,40 @@ _EXTERNAL_BUILD_HOSTS = frozenset(
 )
 _ALLOWED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _POBBIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_POBBIN_USER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_POBBIN_USER_BUILD_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
+_POBBIN_RESERVED_SEGMENTS = frozenset(
+    {
+        "about",
+        "api",
+        "assets",
+        "auth",
+        "builds",
+        "docs",
+        "faq",
+        "help",
+        "login",
+        "logout",
+        "pob",
+        "privacy",
+        "profile",
+        "raw",
+        "register",
+        "search",
+        "settings",
+        "signup",
+        "static",
+        "terms",
+        "u",
+        "user",
+        "users",
+    }
+)
 _PASTEBIN_ID_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 2
+_MAX_UPSTREAM_RETRIES = 1
+_UPSTREAM_RETRY_DELAY = 0.25
 _MAX_FETCH_BYTES = 2 * 1024 * 1024
 _MAX_BUILD_PASSIVES = 1000
 _MAX_BUILD_SKILLS = 64
@@ -96,15 +130,66 @@ def _validate_build_id(
     return build_id
 
 
+def _resolve_pobbin_path(path: str) -> tuple[str, str]:
+    """pobb.in 경로를 검증하고 (정규화 ID, raw 다운로드 URL)을 반환한다."""
+    segments = [seg for seg in path.split("/") if seg]
+    if "//" in path or any(
+        seg in (".", "..") or "\\" in seg or "\x00" in seg for seg in segments
+    ):
+        raise _invalid_provider_url("pobb.in", "유효하지 않은 URL 경로입니다")
+
+    # /u/<username>/<id> 및 /u/<username>/<id>/raw 형식 지원
+    if (
+        len(segments) in (3, 4)
+        and segments[0].lower() == "u"
+        and (len(segments) == 3 or segments[3].lower() == "raw")
+    ):
+        username = segments[1]
+        bid = segments[2]
+        if (
+            not _POBBIN_USER_RE.fullmatch(username)
+            or not _POBBIN_USER_BUILD_RE.fullmatch(bid)
+            or bid.lower() == "raw"
+        ):
+            raise _invalid_provider_url(
+                "pobb.in", "유효하지 않은 pobb.in 사용자 빌드 주소입니다"
+            )
+        return f"u/{username}/{bid}", f"https://pobb.in/u/{username}/{bid}/raw"
+
+    # /pob/<id> 및 /pob/<id>/raw 별칭 형식 지원
+    if (
+        len(segments) in (2, 3)
+        and segments[0].lower() == "pob"
+        and (len(segments) == 2 or segments[2].lower() == "raw")
+    ):
+        if segments[1].lower() in _POBBIN_RESERVED_SEGMENTS:
+            raise _invalid_provider_url("pobb.in", "유효하지 않은 pobb.in 빌드 ID입니다")
+        bid = _validate_build_id(segments[1], pattern=_POBBIN_ID_RE, provider="pobb.in")
+        return bid, f"https://pobb.in/{bid}/raw"
+
+    # /<id> 및 /<id>/raw 표준 형식 지원 (비빌드 예약 경로는 선차단)
+    if len(segments) in (1, 2) and (len(segments) == 1 or segments[1].lower() == "raw"):
+        if segments[0].lower() in _POBBIN_RESERVED_SEGMENTS:
+            raise _invalid_provider_url(
+                "pobb.in",
+                "pobb.in 링크는 https://pobb.in/<ID> 또는 https://pobb.in/u/<사용자>/<ID> 형식이어야 합니다.",
+            )
+        bid = _validate_build_id(segments[0], pattern=_POBBIN_ID_RE, provider="pobb.in")
+        return bid, f"https://pobb.in/{bid}/raw"
+
+    raise _invalid_provider_url(
+        "pobb.in",
+        "pobb.in 링크는 https://pobb.in/<ID> 또는 https://pobb.in/u/<사용자>/<ID> 형식이어야 합니다.",
+    )
+
+
 def parse_pobbin_id(url: str) -> str:
     """pobb.in URL에서 빌드 ID를 검증·추출한다."""
     host, path = _external_build_address(url)
     if host != "pobb.in":
         raise WebInputError("pobb.in URL을 입력해 주세요", code="unsupported_url_host")
-    segments = [seg for seg in path.split("/") if seg]
-    if not segments:
-        raise _invalid_provider_url(host, "pobb.in URL에 빌드 ID가 없습니다")
-    return _validate_build_id(segments[0], pattern=_POBBIN_ID_RE, provider=host)
+    build_key, _ = _resolve_pobbin_path(path)
+    return build_key
 
 
 def _external_build_address(url: str) -> tuple[str, str]:
@@ -119,7 +204,8 @@ def _external_build_address(url: str) -> tuple[str, str]:
         raise WebInputError(
             "외부 빌드 URL 형식이 올바르지 않습니다", code="unsupported_url_host"
         ) from exc
-    if parsed.scheme not in ("http", "https"):
+    # PoB 데스크톱 공유 프로토콜(pob://, pob2://)이 허용 호스트를 감싼 경우도 정규화해 수용한다.
+    if parsed.scheme not in ("http", "https", "pob", "pob2"):
         raise WebInputError(
             "외부 빌드 URL은 http 또는 https 형식이어야 합니다",
             code="unsupported_url_host",
@@ -155,17 +241,8 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
         raise _invalid_provider_url(host, "유효하지 않은 URL 경로입니다")
 
     if host == "pobb.in":
-        if len(segments) >= 2 and segments[0].lower() == "pob":
-            bid = _validate_build_id(
-                segments[1], pattern=_POBBIN_ID_RE, provider="pobb.in"
-            )
-        elif segments:
-            bid = _validate_build_id(
-                segments[0], pattern=_POBBIN_ID_RE, provider="pobb.in"
-            )
-        else:
-            raise _invalid_provider_url(host, "pobb.in URL에 빌드 ID가 없습니다")
-        return "pobb.in", f"https://pobb.in/{bid}/raw"
+        _, raw_url = _resolve_pobbin_path(path)
+        return "pobb.in", raw_url
 
     if host == "maxroll.gg":
         if (
@@ -202,10 +279,11 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
 
     if host in ("poe.ninja", "poe2.ninja"):
         game_seg = "poe2" if host == "poe2.ninja" else "poe1"
-        if segments and segments[0] in ("poe1", "poe2"):
-            game_seg = segments.pop(0)
-        if segments[:1] == ["builds"]:
-            if len(segments) == 5 and segments[2] == "character":
+        if segments and segments[0].lower() in ("poe1", "poe2"):
+            game_seg = segments.pop(0).lower()
+        lower_segments = [seg.lower() for seg in segments]
+        if lower_segments[:1] == ["builds"]:
+            if len(lower_segments) >= 5 and lower_segments[2] == "character":
                 raise _invalid_provider_url(
                     host,
                     "poe.ninja 캐릭터 주소입니다. 해당 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요.",
@@ -216,14 +294,21 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
                 "poe.ninja 빌드 목록 주소입니다. 원하는 캐릭터 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요.",
                 kind="list",
             )
-        # Only a single share ID may follow /pob/ or /pob/raw/. In particular,
-        # /pob/raw/overview/code is a character export, not a share named overview.
-        if segments[:2] == ["pob", "raw"]:
+        # /poe2/profile/<account>/<league>/character/<name> 및 /poe1/profile/... 캐릭터 프로필 주소 분류
+        if lower_segments[:1] == ["profile"] and len(lower_segments) >= 2:
+            raise _invalid_provider_url(
+                host,
+                "poe.ninja 캐릭터 주소입니다. 해당 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요.",
+                kind="character",
+            )
+        # /pob/ 또는 /pob/raw/ 뒤에는 단일 공유 ID만 허용한다(/pob/raw/overview/code 등 캐릭터 내보내기 경로 차단 유지).
+        if lower_segments[:2] == ["pob", "raw"]:
             segments.pop(1)
+            lower_segments.pop(1)
         if (
             "//" in path
             or len(segments) != 2
-            or segments[0] != "pob"
+            or lower_segments[0] != "pob"
             or not _ALLOWED_ID_RE.fullmatch(segments[1])
         ):
             raise _invalid_provider_url(
@@ -369,52 +454,141 @@ def _decode_fetched_payload(raw_bytes: bytes, encoding: str, provider: str) -> s
     return text
 
 
+def _safe_redirect_url(current_url: str, location: str | None) -> str | None:
+    """SSRF를 방지하면서 동일 허용 호스트로의 리다이렉트 대상만 안전하게 해석한다."""
+    if not isinstance(location, str):
+        return None
+    loc = location.strip()
+    if not loc or any(ch.isspace() or ord(ch) < 32 for ch in loc):
+        return None
+    try:
+        base = urlsplit(current_url)
+        target_url = urljoin(current_url, loc)
+        target = urlsplit(target_url)
+    except ValueError:
+        return None
+    if target.scheme != base.scheme or "@" in target.netloc:
+        return None
+    base_netloc = base.netloc.lower()
+    target_netloc = target.netloc.lower()
+    if ":" in base_netloc:
+        if target_netloc != base_netloc:
+            return None
+    else:
+        if ":" in target_netloc:
+            return None
+        if target_netloc.removeprefix("www.") != base_netloc.removeprefix("www."):
+            return None
+    raw_segments = [seg for seg in target.path.split("/") if seg]
+    if any(
+        seg in (".", "..") or "\\" in seg or "\x00" in seg for seg in raw_segments
+    ):
+        return None
+    return target_url
+
+
 async def fetch_pobbin_code(url: str, *, timeout: float = 12.0) -> str:
     """허용된 외부 PoB 공유 엔드포인트에서 빌드 코드/XML/.build 텍스트를 안전하게 가져온다."""
     provider, raw_url = resolve_external_build_url(url)
-    raw_bytes = bytearray()
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=timeout,
-            headers={
-                "User-Agent": "pob-ai-web/1.0",
-                "Accept-Encoding": "identity, gzip",
-            },
-        ) as client:
-            async with client.stream("GET", raw_url) as response:
-                if response.status_code != 200:
-                    raise _upstream_fetch_failed(
-                        provider,
-                        f"{provider} 응답 오류(HTTP {response.status_code}). "
-                        "공개된 빌드 링크인지 확인하세요",
-                        upstream_status=response.status_code,
-                    )
-                encoding = (
-                    response.headers.get("content-encoding", "identity").strip().lower()
-                )
-                if encoding not in ("", "identity", "gzip"):
-                    raise _upstream_fetch_failed(
-                        provider, f"{provider} 응답의 압축 형식을 지원하지 않습니다"
-                    )
-                async for chunk in response.aiter_raw():
-                    if len(chunk) > _MAX_FETCH_BYTES - len(raw_bytes):
-                        raise WebInputTooLarge(
-                            f"{provider} 응답이 최대 크기({_MAX_FETCH_BYTES:,}바이트)를 초과했습니다"
-                        )
-                    raw_bytes.extend(chunk)
-    except httpx.TimeoutException as exc:
-        raise _upstream_fetch_failed(
-            provider,
-            f"{provider}에서 빌드를 가져오는 도중 시간이 초과되었습니다",
-            timeout=True,
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise _upstream_fetch_failed(
-            provider, f"{provider}에서 빌드를 가져오지 못했습니다"
-        ) from exc
+    can_retry = timeout > 0
 
-    return _decode_fetched_payload(bytes(raw_bytes), encoding, provider)
+    for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
+        raw_bytes = bytearray()
+        encoding = "identity"
+        retry_needed = False
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=timeout,
+                headers={
+                    "User-Agent": "pob-ai-web/1.0",
+                    "Accept-Encoding": "identity, gzip",
+                },
+            ) as client:
+                current_url = raw_url
+                redirects = 0
+                while True:
+                    async with client.stream("GET", current_url) as response:
+                        status = response.status_code
+                        if status in _REDIRECT_STATUS_CODES:
+                            next_url = _safe_redirect_url(
+                                current_url, response.headers.get("location")
+                            )
+                            if next_url is not None and redirects < _MAX_REDIRECTS:
+                                current_url = next_url
+                                redirects += 1
+                                continue
+                            raise _upstream_fetch_failed(
+                                provider,
+                                f"{provider} 응답 오류(HTTP {status}). "
+                                "공개된 빌드 링크인지 확인하세요",
+                                upstream_status=status,
+                            )
+                        if status == 429:
+                            raise WebInputError(
+                                "외부 빌드 제공처 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요",
+                                code="upstream_rate_limited",
+                                status_code=503,
+                                params={"provider": provider, "upstreamStatus": 429},
+                            )
+                        if 500 <= status <= 599:
+                            if can_retry and attempt < _MAX_UPSTREAM_RETRIES:
+                                retry_needed = True
+                                break
+                            raise _upstream_fetch_failed(
+                                provider,
+                                f"{provider} 응답 오류(HTTP {status}). "
+                                "공개된 빌드 링크인지 확인하세요",
+                                upstream_status=status,
+                            )
+                        if status != 200:
+                            # 4xx 응답은 재시도하지 않고 즉시 오류를 반환한다.
+                            raise _upstream_fetch_failed(
+                                provider,
+                                f"{provider} 응답 오류(HTTP {status}). "
+                                "공개된 빌드 링크인지 확인하세요",
+                                upstream_status=status,
+                            )
+                        encoding = (
+                            response.headers.get("content-encoding", "identity")
+                            .strip()
+                            .lower()
+                        )
+                        if encoding not in ("", "identity", "gzip"):
+                            raise _upstream_fetch_failed(
+                                provider,
+                                f"{provider} 응답의 압축 형식을 지원하지 않습니다",
+                            )
+                        async for chunk in response.aiter_raw():
+                            if len(chunk) > _MAX_FETCH_BYTES - len(raw_bytes):
+                                raise WebInputTooLarge(
+                                    f"{provider} 응답이 최대 크기({_MAX_FETCH_BYTES:,}바이트)를 초과했습니다"
+                                )
+                            raw_bytes.extend(chunk)
+                        break
+        except httpx.TimeoutException as exc:
+            if can_retry and attempt < _MAX_UPSTREAM_RETRIES:
+                await asyncio.sleep(_UPSTREAM_RETRY_DELAY)
+                continue
+            raise _upstream_fetch_failed(
+                provider,
+                f"{provider}에서 빌드를 가져오는 도중 시간이 초과되었습니다",
+                timeout=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            if can_retry and attempt < _MAX_UPSTREAM_RETRIES:
+                await asyncio.sleep(_UPSTREAM_RETRY_DELAY)
+                continue
+            raise _upstream_fetch_failed(
+                provider, f"{provider}에서 빌드를 가져오지 못했습니다"
+            ) from exc
+
+        if retry_needed:
+            await asyncio.sleep(_UPSTREAM_RETRY_DELAY)
+            continue
+        return _decode_fetched_payload(bytes(raw_bytes), encoding, provider)
+
+    raise _upstream_fetch_failed(provider, f"{provider}에서 빌드를 가져오지 못했습니다")
 
 
 fetch_external_build_code = fetch_pobbin_code

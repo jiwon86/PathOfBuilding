@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   BuildInputError,
   detectBuildInputKind,
+  detectBuildInputWarning,
   detectExternalUrlBadge,
   multilineBuildPaste,
   resolveBuildImportPayload,
@@ -59,18 +60,63 @@ test("resolveBuildImportPayload: 코드 탭의 승인 URL과 스킴 생략 단�
     resolveBuildImportPayload("www.poe.ninja/poe2/pob/abc1234", { mode: "auto" }),
     { url: "https://www.poe.ninja/poe2/pob/abc1234", game: "auto" },
   );
-  // 승인 호스트의 캐릭터/루트 URL도 미지원 호스트가 아닌 url 경로로 보내 서버의 제공자별 안내를 받는다.
   assert.deepEqual(
-    resolveBuildImportPayload("https://poe.ninja/poe2/builds/test/character/acct/hero", { mode: "code" }),
-    { url: "https://poe.ninja/poe2/builds/test/character/acct/hero", game: "auto" },
+    resolveBuildImportPayload("https://poe.ninja/POE1/POB/RAW/AbCd_1234", { mode: "url" }),
+    { url: "https://poe.ninja/POE1/POB/RAW/AbCd_1234", game: "auto" },
   );
   assert.deepEqual(
-    resolveBuildImportPayload("https://poe.ninja", { mode: "auto" }),
-    { url: "https://poe.ninja", game: "auto" },
+    resolveBuildImportPayload("https://poe2.ninja/pob/abc1234", { mode: "auto" }),
+    { url: "https://poe2.ninja/pob/abc1234", game: "auto" },
   );
   assert.equal(detectBuildInputKind("pobb.in/AbCd1234"), "url");
+  assert.equal(detectBuildInputKind("https://poe.ninja/poe2/pob/abc1234"), "url");
+  assert.equal(detectBuildInputWarning("https://poe.ninja/poe2/pob/abc1234", { isKo: true }), null);
   assert.equal(detectExternalUrlBadge("poe.ninja/poe2/pob/abc1234"), "poe.ninja");
   assert.equal(detectExternalUrlBadge("pobb.in/AbCd1234"), "pobb.in");
+});
+
+test("poe.ninja 캐릭터·프로필·빌드 목록·루트 링크는 배지를 띄우지 않고 즉시 선제 안내한다", () => {
+  const characterUrls = [
+    "https://poe.ninja/poe2/builds/dawn/character/acct/hero",
+    "https://poe.ninja/poe1/profile/acct/character/hero",
+    "poe.ninja/builds/settlers/character/acct/hero",
+    "https://poe.ninja/poe2/pob/raw/overview/code",
+  ];
+  for (const url of characterUrls) {
+    assert.equal(detectBuildInputKind(url), "invalid-url", url);
+    assert.equal(detectExternalUrlBadge(url), "", url);
+    const warnKo = detectBuildInputWarning(url, { isKo: true });
+    assert.equal(warnKo?.code, "invalid_poe_ninja_url", url);
+    assert.match(warnKo?.message ?? "", /Copy PoB code/);
+    assert.match(warnKo?.message ?? "", /캐릭터 페이지/);
+    const warnEn = detectBuildInputWarning(url, { lang: "en" });
+    assert.match(warnEn?.message ?? "", /Copy PoB code/);
+    assert.match(warnEn?.message ?? "", /character page/i);
+    const warnJa = detectBuildInputWarning(url, { lang: "ja" });
+    assert.match(warnJa?.message ?? "", /Copy PoB code/);
+    assert.throws(
+      () => resolveBuildImportPayload(url, { mode: "code", isKo: true }),
+      (err) => err instanceof BuildInputError && err.code === "invalid_poe_ninja_url",
+    );
+  }
+
+  for (const listUrl of ["https://poe.ninja/poe2/builds/dawn", "https://poe.ninja/builds/settlers"]) {
+    assert.equal(detectBuildInputKind(listUrl), "invalid-url");
+    assert.match(detectBuildInputWarning(listUrl, { isKo: true })?.message ?? "", /빌드 목록/);
+    assert.throws(
+      () => resolveBuildImportPayload(listUrl, { mode: "url", isKo: true }),
+      (err) => err instanceof BuildInputError && err.code === "invalid_poe_ninja_url",
+    );
+  }
+
+  for (const otherUrl of ["https://poe.ninja", "https://poe.ninja/poe2/pob/", "https://poe.ninja/poe2//pob/abc1234"]) {
+    assert.equal(detectBuildInputKind(otherUrl), "invalid-url");
+    assert.match(detectBuildInputWarning(otherUrl, { isKo: true })?.message ?? "", /\/pob\//);
+    assert.throws(
+      () => resolveBuildImportPayload(otherUrl, { mode: "auto", isKo: true }),
+      (err) => err instanceof BuildInputError && err.code === "invalid_poe_ninja_url",
+    );
+  }
 });
 
 test("스킴 생략 링크의 앞 구분자를 단독 URL이나 다른 호스트의 일부로 혼동하지 않는다", () => {
