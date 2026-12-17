@@ -16,6 +16,14 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from .admin_craft_usage import (
+    CraftLabelResolver,
+    initialize_craft_usage_schema,
+    insert_craft_event,
+    prune_craft_usage,
+    query_craft_usage_overview,
+    validate_craft_event_args,
+)
 from .admin_db_usage import (
     DbLabelResolver,
     initialize_db_usage_schema,
@@ -57,8 +65,9 @@ _FEATURES = (
     "desktop_download",
     "overlay_passive_guide",
     "overlay_build_export",
+    "craft_import",
 )
-_BOT_KINDS = ("pageview", "db_view", "db_fetch")
+_BOT_KINDS = ("pageview", "db_view", "db_fetch", "craft_event")
 _COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
 _DESKTOP_SURFACES = ("overlay", "app")
 _DESKTOP_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
@@ -487,6 +496,7 @@ def _rotate(db: sqlite3.Connection, day: int) -> int:
         "DELETE FROM bot_hits WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
     )
     prune_db_usage(db, day - _HISTORY_DAYS * _DAY)
+    prune_craft_usage(db, day - _HISTORY_DAYS * _DAY)
     prune_error_logs(db, day - _HISTORY_DAYS * _DAY)
     return day
 
@@ -608,6 +618,7 @@ class AnalyticsStore:
                 "CREATE INDEX IF NOT EXISTS bot_hits_occurred ON bot_hits(occurred_at)"
             )
             initialize_db_usage_schema(db)
+            initialize_craft_usage_schema(db)
             initialize_error_logs_schema(db)
 
     @contextmanager
@@ -775,6 +786,85 @@ class AnalyticsStore:
                 status=status,
             )
 
+    def record_craft_events(
+        self,
+        *,
+        peer: str,
+        mobile: bool,
+        game: str,
+        items: list[dict[str, Any]],
+        now: float | None = None,
+    ) -> None:
+        """크래프팅 매니저(/craft) 방문·제작 실행 배치를 일별 HMAC 방문자 기준으로 기록한다."""
+        if not items:
+            return
+        validated: list[tuple[str, str | None, str | None, int]] = []
+        for entry in items:
+            event = entry.get("event")
+            if not isinstance(event, str):
+                raise ValueError("Invalid craft analytics event")
+            clean_base, clean_tool, clean_count = validate_craft_event_args(
+                game=game,
+                event=event,
+                base_name=entry.get("base_name"),
+                tool_id=entry.get("tool_id"),
+                count=entry.get("count", 1),
+            )
+            validated.append((event, clean_base, clean_tool, clean_count))
+        stamp = time.time() if now is None else now
+        day = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = _rotate(db, day)
+            if day < latest - _HISTORY_DAYS * _DAY:
+                raise ValueError(
+                    "Observation falls outside the analytics retention window"
+                )
+            if peer and day < latest - _DAY:
+                raise ValueError("Observation predates the retained daily visitor keys")
+            visitor = _visitor(db, day, peer) if peer else None
+            for event, clean_base, clean_tool, clean_count in validated:
+                insert_craft_event(
+                    db,
+                    stamp=stamp,
+                    day=day,
+                    visitor=visitor,
+                    mobile=mobile,
+                    game=game,
+                    event=event,
+                    base_name=clean_base,
+                    tool_id=clean_tool,
+                    count=clean_count,
+                )
+
+    def record_craft_event(
+        self,
+        *,
+        peer: str,
+        mobile: bool,
+        game: str,
+        event: str,
+        base_name: str | None = None,
+        tool_id: str | None = None,
+        count: int = 1,
+        now: float | None = None,
+    ) -> None:
+        """단일 크래프팅 사용 이벤트를 기록한다."""
+        self.record_craft_events(
+            peer=peer,
+            mobile=mobile,
+            game=game,
+            items=[
+                {
+                    "event": event,
+                    "base_name": base_name,
+                    "tool_id": tool_id,
+                    "count": count,
+                }
+            ],
+            now=now,
+        )
+
     def record_bot_hit(self, *, kind: str, now: float | None = None) -> None:
         """인간 통계에서 제외된 검색·AI·미리보기 크롤러 요청 건수만 종류별로 분리 기록한다."""
         if kind not in _BOT_KINDS:
@@ -891,6 +981,7 @@ class AnalyticsStore:
         now: float | None = None,
         *,
         db_label_resolver: DbLabelResolver | None = None,
+        craft_label_resolver: CraftLabelResolver | None = None,
     ) -> dict[str, Any]:
         """Return one aggregate snapshot with inclusive rolling windows ending at now.
 
@@ -974,6 +1065,15 @@ class AnalyticsStore:
                 history_days=_HISTORY_DAYS,
                 db_label_resolver=db_label_resolver,
             )
+            craft_usage = query_craft_usage_overview(
+                db,
+                stamp,
+                today=today,
+                hour_sec=_HOUR,
+                day_sec=_DAY,
+                history_days=_HISTORY_DAYS,
+                craft_label_resolver=craft_label_resolver,
+            )
             countries = _country_overview(db, stamp, today=today)
             bots = _bot_overview(db, stamp, today=today)
             desktop_app = _desktop_app_overview(
@@ -995,6 +1095,7 @@ class AnalyticsStore:
                 for name in _FEATURES
             ],
             "dbUsage": db_usage,
+            "craftUsage": craft_usage,
             "countries": countries,
             "bots": bots,
             "desktopApp": desktop_app,

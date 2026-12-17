@@ -70,6 +70,7 @@ from pob_ai.ladder.errors import LadderError
 from .combat_presets import combat_preset
 from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
+from .admin_craft_usage import CRAFT_COUNT_MAX, CRAFT_EVENTS, CRAFT_GAMES
 from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
 from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
 from .build_import_checks import ensure_item_lines_intact
@@ -1670,7 +1671,131 @@ def create_app(
             return _error_response(str(exc), code="invalid_argument")
         except EngineError as exc:
             return _exception_error_response(exc, 400, request=request)
+        request.state.usage_event = ("craft_import", game)
+        if not is_bot_request(request):
+            imported_base_id = (
+                result.get("item", {}).get("baseId")
+                if isinstance(result.get("item"), dict)
+                else None
+            )
+            imported_base_name = (
+                rules.bases.get(imported_base_id, {}).get("name")
+                if isinstance(imported_base_id, str)
+                else None
+            )
+            try:
+                await asyncio.to_thread(
+                    analytics.record_craft_event,
+                    peer=limits.peer(request),
+                    mobile=is_mobile_request(request),
+                    game=game,
+                    event="import_slot" if sid else "import_paste",
+                    base_name=(
+                        imported_base_name
+                        if isinstance(imported_base_name, str) and imported_base_name
+                        else None
+                    ),
+                )
+            except (OSError, sqlite3.Error, ValueError):
+                _LOG.exception("Could not persist craft import usage event")
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def record_craft_events_ep(request: Request) -> Response:
+        # 크래프팅 비컨의 제한 응답과 저장 오류는 일반 운영 이벤트 집계에서 제외한다.
+        request.state.skip_usage_metrics = True
+        scheme = "https" if public_mode else limits.scheme(request)
+        if (
+            not same_origin(request, scheme)
+            or request.headers.getlist("x-pob-craft-event") != ["1"]
+        ):
+            return _error_response(
+                "크래프팅 이벤트 요청을 확인할 수 없습니다", 403, code="origin_forbidden"
+            )
+        if limited := limits.check(request, "craft_event"):
+            return limited
+        content_types = request.headers.getlist("content-type")
+        if (
+            len(content_types) != 1
+            or content_types[0].partition(";")[0].strip().lower() != "application/json"
+        ):
+            return _error_response(
+                "크래프팅 이벤트 요청은 application/json이어야 합니다", 415
+            )
+        game = request.path_params["game"]
+        if game not in CRAFT_GAMES:
+            return _error_response("유효하지 않은 크래프팅 게임입니다")
+        rules = await asyncio.to_thread(craft_rules.load, game)
+        if rules is None:
+            return _error_response("제작 규칙이 없는 게임입니다", 404)
+        try:
+            body = await read_json_body(request, limit=4096, reject_duplicate_keys=True)
+        except JsonBodyError as exc:
+            return _error_response(str(exc.detail), exc.status_code)
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"events"}
+            or not isinstance(body["events"], list)
+            or not 1 <= len(body["events"]) <= 20
+        ):
+            return _error_response("크래프팅 이벤트 요청 형식이 올바르지 않습니다")
+
+        allowed_client_events = frozenset(CRAFT_EVENTS) - {
+            "visit",
+            "import_paste",
+            "import_slot",
+        }
+        items: list[dict[str, Any]] = []
+        for raw_entry in body["events"]:
+            if not isinstance(raw_entry, dict):
+                return _error_response("크래프팅 이벤트 항목 형식이 올바르지 않습니다")
+            if set(raw_entry) - {"event", "baseName", "toolId", "count"}:
+                return _error_response("허용되지 않은 크래프팅 이벤트 필드가 포함되어 있습니다")
+            ev = raw_entry.get("event")
+            if not isinstance(ev, str) or ev not in allowed_client_events:
+                return _error_response("유효하지 않은 크래프팅 이벤트 유형입니다")
+            cnt = raw_entry.get("count", 1)
+            if isinstance(cnt, bool) or not isinstance(cnt, int) or not 1 <= cnt <= CRAFT_COUNT_MAX:
+                return _error_response("유효하지 않은 크래프팅 이벤트 건수입니다")
+            base_name = raw_entry.get("baseName")
+            if base_name is not None:
+                if (
+                    ev != "select_base"
+                    or not isinstance(base_name, str)
+                    or base_name not in rules.valid_base_names
+                ):
+                    return _error_response("유효하지 않은 크래프팅 베이스 이름입니다")
+            tool_id = raw_entry.get("toolId")
+            if tool_id is not None:
+                if (
+                    ev != "apply"
+                    or not isinstance(tool_id, str)
+                    or tool_id not in rules.valid_tool_ids
+                ):
+                    return _error_response("유효하지 않은 크래프팅 도구 ID입니다")
+            items.append(
+                {
+                    "event": ev,
+                    "base_name": base_name,
+                    "tool_id": tool_id,
+                    "count": cnt,
+                }
+            )
+
+        try:
+            if is_bot_request(request):
+                await asyncio.to_thread(analytics.record_bot_hit, kind="craft_event")
+            else:
+                await asyncio.to_thread(
+                    analytics.record_craft_events,
+                    peer=limits.peer(request),
+                    mobile=is_mobile_request(request),
+                    game=game,
+                    items=items,
+                )
+        except (OSError, sqlite3.Error, ValueError):
+            _LOG.exception("Could not persist craft usage events")
+            return _error_response("크래프팅 사용 통계를 저장할 수 없습니다", 503)
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     async def _db_game_blob_response(
         request: Request,
@@ -1778,16 +1903,26 @@ def create_app(
                 await asyncio.to_thread(analytics.record_bot_hit, kind="pageview")
             else:
                 desktop, surface, version = resolve_desktop_client(request)
+                mobile_req = not desktop and is_mobile_request(request)
+                peer_id = limits.peer(request)
                 await asyncio.to_thread(
                     analytics.record,
-                    peer=limits.peer(request),
-                    mobile=not desktop and is_mobile_request(request),
+                    peer=peer_id,
+                    mobile=mobile_req,
                     country=limits.country(request),
                     desktop=desktop,
                     desktop_surface=surface,
                     desktop_version=version,
                     pageview=True,
                 )
+                if body["page"] == "craft":
+                    await asyncio.to_thread(
+                        analytics.record_craft_event,
+                        peer=peer_id,
+                        mobile=mobile_req,
+                        game="poe2",
+                        event="visit",
+                    )
         except (OSError, sqlite3.Error, ValueError):
             _LOG.exception("Could not persist a pageview")
             return _error_response("페이지 조회 통계를 저장할 수 없습니다", 503)
@@ -4214,6 +4349,7 @@ def create_app(
         Route("/api/economy/{game}/lookup", economy_lookup_ep, methods=["GET"]),
         Route("/api/craft/{game}/rules", craft_rules_ep, methods=["GET"]),
         Route("/api/craft/{game}/economy", craft_economy_ep, methods=["GET"]),
+        Route("/api/craft/{game}/events", record_craft_events_ep, methods=["POST"]),
         Route("/api/craft/import", craft_import_ep, methods=["POST"]),
         Route("/api/metrics/pageview", record_pageview_ep, methods=["POST"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
@@ -4398,6 +4534,7 @@ def create_app(
             AdminApi,
             analytics=analytics,
             db_store=static_db,
+            craft_rules=craft_rules,
             update_watch=update_watch,
             auth=auth,
             inbox=inbox,

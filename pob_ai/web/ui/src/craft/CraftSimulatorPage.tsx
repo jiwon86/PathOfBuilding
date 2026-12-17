@@ -35,6 +35,7 @@ import { equipmentSlotLabel } from "../equipmentSlots";
 import { useI18n } from "../i18n";
 import type { BuildState, GameId, SlotCompareEntry } from "../types";
 import { isCraftAudioMuted, playCraftSfx, setCraftAudioMuted } from "./craftAudio";
+import { flushCraftMetrics, trackCraftMetric } from "./craftMetrics";
 import {
   applyCraftAction,
   buildItemSummaryFromCraftItem,
@@ -184,6 +185,9 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   const [hoverTip, setHoverTip] = useState<CraftHoverTooltipData | null>(null);
   const [armedOmenIds, setArmedOmenIds] = useState<string[]>([]);
   const [autoRearmOmens, setAutoRearmOmens] = useState(false);
+
+  // 크래프팅 페이지 이탈 시 대기 중인 배치 사용 통계를 즉시 전송한다.
+  useEffect(() => () => flushCraftMetrics(game), [game]);
 
   // 스크롤·단계 전환 시 플로팅 호버 툴팁 잔상을 즉시 정리한다.
   useEffect(() => {
@@ -561,6 +565,24 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       const nextBranchSpend = mergeSpendMap(currentNode.branchSpend, res.spend);
       setSessionTotalSpend((prev) => mergeSpendMap(prev, res.spend));
 
+      // 관리자 크래프팅 사용 추이 집계(배치 합산 비컨)
+      if (action.type === "reveal_desecration") {
+        trackCraftMetric(game, { event: "desecrate_reveal" });
+      } else {
+        for (const spent of res.spend) {
+          if (spent.count <= 0) continue;
+          const toolId =
+            spent.kind === "currency"
+              ? `${compiled.currencyById.get(spent.id)?.kind === "desecrate" ? "desecrate" : "currency"}:${spent.id}`
+              : spent.kind === "omen"
+                ? `omen:${spent.id}`
+                : spent.kind === "essence"
+                  ? `essence:${spent.id}`
+                  : `rune:${spent.id}`;
+          trackCraftMetric(game, { event: "apply", toolId, count: spent.count });
+        }
+      }
+
       const nextNode: CraftHistoryNode = {
         id: `n-${Date.now()}-${historyNodes.length}`,
         parentId: currentNode.id,
@@ -605,7 +627,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
         setHeldTool(null);
       }
     },
-    [compiled, currentNode, armedOmenIds, autoRearmOmens, isKo, triggerFlash, historyNodes.length, pinHeldTool, t],
+    [compiled, currentNode, armedOmenIds, autoRearmOmens, game, isKo, triggerFlash, historyNodes.length, pinHeldTool, t],
   );
 
   // 현재 활성/호버 중인 도구의 사전 실행 평가(휘틀링 제거 대상 및 히네코라 예지 포함)
@@ -974,6 +996,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     setEquippingBusy(true);
     try {
       await onEquipToBuild(targetEquipSlot, itemSummary.raw, activeBuild.history?.revision);
+      trackCraftMetric(game, { event: "equip_build" });
       playCraftSfx("success");
       setBannerNotice({
         kind: "info",
@@ -1020,6 +1043,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       `${base.name} (iLvl ${blank.itemLevel})`,
     );
     setStage("workbench");
+    trackCraftMetric(game, { event: "select_base", baseName: base.name });
     onNavigate(craftPath({ game, base: base.name, ilvl: blank.itemLevel }), true);
   };
 
@@ -1693,6 +1717,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                   onClick={() => {
                     const raw = buildPobRawFromCraftItem(compiled, currentItem);
                     void navigator.clipboard.writeText(raw).then(() => {
+                      trackCraftMetric(game, { event: "copy_pob" });
                       setCopiedRaw(true);
                       window.setTimeout(() => setCopiedRaw(false), 1600);
                     });
@@ -2245,6 +2270,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                             heldTool.type === "currency"
                               ? { type: "currency", currencyId: heldTool.id }
                               : { type: "essence", essenceId: heldTool.id };
+                          trackCraftMetric(game, { event: "autoroll" });
                           worker.runAutoRoll(
                             {
                               item: currentNode.item,
@@ -2302,6 +2328,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                             heldTool.type === "currency"
                               ? { type: "currency", currencyId: heldTool.id }
                               : { type: "essence", essenceId: heldTool.id };
+                          trackCraftMetric(game, { event: "montecarlo" });
                           worker.runMonteCarlo({
                             item: currentNode.item,
                             action,

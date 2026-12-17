@@ -971,6 +971,7 @@ def test_pageviews_session_operations_and_bounded_edits(
             "desktop_download": 0,
             "overlay_passive_guide": 0,
             "overlay_build_export": 0,
+            "craft_import": 0,
         }
         release.set()
         client.get(f"/api/jobs/{submitted.json()['jobId']}/stream").raise_for_status()

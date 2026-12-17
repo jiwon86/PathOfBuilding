@@ -1750,6 +1750,66 @@ export interface AdminDbFetchSummary {
   poe2Count24h: number;
 }
 
+export interface AdminCraftTrafficPoint {
+  hour?: string;
+  date?: string;
+  visits: number;
+  uv: number;
+  actions: number;
+  desecrate: number;
+}
+
+export interface AdminCraftActionUsage {
+  event: string;
+  count24h: number;
+  count7d: number;
+  uv24h: number;
+}
+
+export interface AdminCraftTopBase {
+  name: string;
+  nameKo?: string | null;
+  count24h: number;
+  count7d: number;
+}
+
+export interface AdminCraftTopTool {
+  toolId: string;
+  category: string;
+  name: string;
+  nameKo?: string | null;
+  count24h: number;
+  count7d: number;
+}
+
+export interface AdminCraftUsage {
+  firstObservedAt: string | null;
+  summary: {
+    activeVisitors5m: number;
+    todayVisits: number;
+    todayUv: number;
+    todayActions: number;
+    visits24h: number;
+    uv24h: number;
+    actions24h: number;
+    visits7d: number;
+    uv7d: number;
+    actions7d: number;
+    desecrate24h: number;
+    desecrate7d: number;
+    simulations24h: number;
+    simulations7d: number;
+    imports24h: number;
+    imports7d: number;
+    mobileRatioPct24h: number;
+  };
+  hourly: AdminCraftTrafficPoint[];
+  daily: AdminCraftTrafficPoint[];
+  actions: AdminCraftActionUsage[];
+  topBases: AdminCraftTopBase[];
+  topTools: AdminCraftTopTool[];
+}
+
 export interface AdminDbUsage {
   firstObservedAt: string | null;
   summary: {
@@ -1932,6 +1992,7 @@ export interface AdminOverview {
   daily: AdminTrafficPoint[];
   features: AdminFeatureUsage[];
   dbUsage?: AdminDbUsage;
+  craftUsage?: AdminCraftUsage;
   countries?: AdminCountryUsage;
   bots?: AdminBotUsage;
   desktopApp?: AdminDesktopAppOverview;

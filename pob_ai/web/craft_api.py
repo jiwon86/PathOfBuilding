@@ -58,6 +58,22 @@ class CraftRulesStore:
                     raise CraftRulesUnavailable(game) from exc
             return self._cache[game]
 
+    def resolve_usage_label(
+        self, kind: str, key: str
+    ) -> tuple[str, str | None] | None:
+        """관리자 크래프팅 Top 10 표기를 위해 베이스·도구의 영문/한글 이름을 반환한다."""
+        try:
+            rules = self.load("poe2")
+        except CraftRulesUnavailable:
+            return None
+        if rules is None:
+            return None
+        if kind == "base":
+            return rules.base_labels.get(key)
+        if kind == "tool":
+            return rules.tool_labels.get(key)
+        return None
+
 
 _LANGS = ("en", "ko", "ja")
 _NAMES = ("name", "nameKo", "nameJa")
@@ -298,6 +314,27 @@ class CraftRules:
             for row in data[section]
         ]
         self.bases = {base["id"]: base for base in data["bases"]}
+        self.base_labels: dict[str, tuple[str, str | None]] = {
+            base["name"]: (base["name"], base.get("nameKo"))
+            for base in data["bases"]
+            if isinstance(base.get("name"), str)
+        }
+        self.tool_labels: dict[str, tuple[str, str | None]] = {}
+        for cur in data["currencies"]:
+            if isinstance(cur.get("id"), str) and isinstance(cur.get("name"), str):
+                prefix = "desecrate" if cur.get("kind") == "desecrate" else "currency"
+                self.tool_labels[f"{prefix}:{cur['id']}"] = (cur["name"], cur.get("nameKo"))
+        for ess in data["essences"]:
+            if isinstance(ess.get("id"), str) and isinstance(ess.get("name"), str):
+                self.tool_labels[f"essence:{ess['id']}"] = (ess["name"], ess.get("nameKo"))
+        for sock in data["socketables"]:
+            if isinstance(sock.get("id"), str) and isinstance(sock.get("name"), str):
+                self.tool_labels[f"rune:{sock['id']}"] = (sock["name"], sock.get("nameKo"))
+        for omen in data["omens"]:
+            if isinstance(omen.get("id"), str) and isinstance(omen.get("name"), str):
+                self.tool_labels[f"omen:{omen['id']}"] = (omen["name"], omen.get("nameKo"))
+        self.valid_base_names = frozenset(self.base_labels)
+        self.valid_tool_ids = frozenset(self.tool_labels)
         self.names: dict[str, set[str]] = defaultdict(set)
         for base in data["bases"]:
             for field_name in (*_NAMES, "pobName"):

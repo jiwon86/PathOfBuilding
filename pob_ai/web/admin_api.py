@@ -43,6 +43,7 @@ from .jobs import RecommendJobManager
 from .sessions import WebSessionManager, has_poe2_checkout
 
 if TYPE_CHECKING:
+    from .craft_api import CraftRulesStore
     from .db_store import DbStore
 
 
@@ -131,6 +132,7 @@ class AdminApi:
         public: bool,
         update_watch: RemoteUpdateMonitor,
         db_store: DbStore | None = None,
+        craft_rules: CraftRulesStore | None = None,
         deploy: AdminDeployController | None = None,
     ):
         self.app = app
@@ -141,6 +143,7 @@ class AdminApi:
         self.auth_store = auth.store
         self.update_watch = update_watch
         self.db_store = db_store
+        self.craft_rules = craft_rules
         self.deploy = deploy if deploy is not None else AdminDeployController.from_env()
         self.started = time.monotonic()
         self.revision = _poe2_revision()
@@ -281,6 +284,9 @@ class AdminApi:
             metrics = self.analytics.overview(
                 db_label_resolver=self.db_store.resolve_view_label
                 if self.db_store is not None
+                else None,
+                craft_label_resolver=self.craft_rules.resolve_usage_label
+                if self.craft_rules is not None
                 else None,
             )
             realtime = {

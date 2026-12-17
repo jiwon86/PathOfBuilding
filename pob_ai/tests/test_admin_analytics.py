@@ -184,6 +184,7 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"name": "desktop_download", "count24h": 0, "count7d": 0},
         {"name": "overlay_passive_guide", "count24h": 0, "count7d": 0},
         {"name": "overlay_build_export", "count24h": 0, "count7d": 0},
+        {"name": "craft_import", "count24h": 0, "count7d": 0},
     ]
 
 

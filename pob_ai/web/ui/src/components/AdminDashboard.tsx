@@ -13,6 +13,7 @@ import {
   Database,
   Eye,
   Globe,
+  Hammer,
   Loader2,
   Lock,
   LogIn,
@@ -33,6 +34,7 @@ import { PobLoadMask } from "./PobLoadMask";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
   AdminAuthStatus,
+  AdminCraftTrafficPoint,
   AdminDbTrafficPoint,
   AdminErrorLogCounts,
   AdminFeedbackDetail,
@@ -83,6 +85,7 @@ const FEATURE_LABELS: Record<string, string> = {
   desktop_login: "데스크톱 앱 로그인",
   desktop_heartbeat: "앱 실행 · 업데이트 확인",
   desktop_download: "설치 파일 다운로드 (.exe)",
+  craft_import: "크래프팅 아이템 붙여넣기 · 불러오기",
 };
 
 const COUNTRY_ACTION_LABELS: Record<string, string> = {
@@ -105,6 +108,27 @@ const COUNTRY_ACTION_LABELS: Record<string, string> = {
   desktop_login: "앱 로그인",
   desktop_heartbeat: "앱 실행 확인",
   desktop_download: "설치 파일 다운로드",
+  craft_import: "크래프팅 아이템 반입",
+};
+
+const CRAFT_ACTION_LABELS: Record<string, string> = {
+  apply: "화폐 · 뼈 · 에센스 · 징조 · 룬 적용",
+  desecrate_reveal: "영혼의 우물 훼손 공개",
+  select_base: "제작 베이스 선택",
+  autoroll: "목표 자동 굴림 실행",
+  montecarlo: "몬테카를로 시뮬레이션",
+  import_paste: "아이템 붙여넣기 (Ctrl+C)",
+  import_slot: "내 빌드 슬롯에서 불러오기",
+  copy_pob: "PoB 원문 복사",
+  equip_build: "제작 아이템 내 빌드 장착",
+};
+
+const CRAFT_TOOL_CATEGORY_LABELS: Record<string, string> = {
+  currency: "화폐",
+  desecrate: "훼손",
+  essence: "에센스",
+  omen: "징조",
+  rune: "룬",
 };
 
 function formatClientKindBadge(
@@ -588,6 +612,161 @@ const DbUsageSvgChart: React.FC<{
   );
 };
 
+// 크래프팅 매니저(/craft) 사용 추이 전용 반응형 SVG 막대 차트 (제작 실행 · 방문 · 훼손 겹침 표시)
+const CraftUsageSvgChart: React.FC<{
+  points: AdminCraftTrafficPoint[];
+  mode: "hourly" | "daily";
+}> = ({ points, mode }) => {
+  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+
+  if (!points.length) {
+    return <div className="admin-empty-box">아직 수집된 크래프팅 사용 추이가 없습니다.</div>;
+  }
+
+  const maxVal = Math.max(
+    1,
+    ...points.map((p) => Math.max(p.actions, p.visits, p.desecrate)),
+  );
+  const W = 680;
+  const H = 184;
+  const padL = 36;
+  const padR = 12;
+  const padT = 16;
+  const padB = 30;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+  const step = innerW / points.length;
+  const barW = Math.max(4, Math.min(22, step * 0.64));
+
+  const labelFor = (p: AdminCraftTrafficPoint) =>
+    formatAdminChartTick(mode === "hourly" ? p.hour : p.date, mode);
+
+  const selected = activeIdx !== null ? points[activeIdx] : points[points.length - 1];
+
+  return (
+    <div className="admin-chart-wrap">
+      {selected && (
+        <div className="admin-chart-readout">
+          <span className="admin-chart-ts">
+            {formatAdminChartReadout(
+              mode === "hourly" ? selected.hour : selected.date,
+              mode,
+            )}
+          </span>
+          <span className="tone-gold">제작 실행 {fmtNum(selected.actions)}</span>
+          <span className="tone-info">방문 {fmtNum(selected.visits)}</span>
+          <span className="tone-good">훼손 {fmtNum(selected.desecrate)}</span>
+          <span className="tone-muted">UV {fmtNum(selected.uv)}</span>
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="admin-chart-svg"
+        role="img"
+        aria-label={mode === "hourly" ? "최근 24시간 크래프팅 사용 차트" : "최근 14일 크래프팅 사용 차트"}
+      >
+        {[0, 0.5, 1].map((ratio) => {
+          const y = padT + innerH * (1 - ratio);
+          const val = Math.round(maxVal * ratio);
+          return (
+            <g key={ratio}>
+              <line
+                x1={padL}
+                x2={W - padR}
+                y1={y}
+                y2={y}
+                stroke="rgba(200, 165, 103, 0.14)"
+                strokeDasharray={ratio === 0 ? undefined : "3 3"}
+              />
+              <text
+                x={padL - 6}
+                y={y + 4}
+                textAnchor="end"
+                fontSize="10"
+                fill="rgba(180, 174, 162, 0.72)"
+              >
+                {val}
+              </text>
+            </g>
+          );
+        })}
+        {points.map((pt, idx) => {
+          const cx = padL + idx * step + step / 2;
+          const actH = Math.max(pt.actions > 0 ? 2 : 0, (pt.actions / maxVal) * innerH);
+          const visH = Math.max(pt.visits > 0 ? 2 : 0, (pt.visits / maxVal) * innerH);
+          const desH = Math.max(pt.desecrate > 0 ? 2 : 0, (pt.desecrate / maxVal) * innerH);
+          const isAct = activeIdx === idx;
+          const showTick = points.length <= 14 || idx % 3 === 0 || idx === points.length - 1;
+          return (
+            <g
+              key={`${pt.hour ?? pt.date}-${idx}`}
+              className="admin-chart-col"
+              onMouseEnter={() => setActiveIdx(idx)}
+              onClick={() => setActiveIdx(idx)}
+            >
+              <rect
+                x={cx - step / 2}
+                y={padT}
+                width={step}
+                height={innerH}
+                fill={isAct ? "rgba(200, 165, 103, 0.08)" : "transparent"}
+              />
+              <rect
+                x={cx - barW / 2}
+                y={padT + innerH - actH}
+                width={barW}
+                height={actH}
+                rx={2}
+                fill="rgba(223, 190, 127, 0.42)"
+              />
+              <rect
+                x={cx - barW / 2}
+                y={padT + innerH - visH}
+                width={Math.max(2, barW * 0.55)}
+                height={visH}
+                rx={2}
+                fill="rgba(96, 165, 250, 0.72)"
+              />
+              {desH > 0 && (
+                <rect
+                  x={cx - barW / 2 + Math.max(2, barW * 0.55)}
+                  y={padT + innerH - desH}
+                  width={Math.max(2, barW - Math.max(2, barW * 0.55))}
+                  height={desH}
+                  rx={2}
+                  fill="#86d136"
+                />
+              )}
+              {showTick && (
+                <text
+                  x={cx}
+                  y={H - 9}
+                  textAnchor="middle"
+                  fontSize="9.5"
+                  fill="rgba(180, 174, 162, 0.78)"
+                >
+                  {labelFor(pt)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      <div className="admin-chart-legend">
+        <span>
+          <i className="swatch is-craft-actions" /> 제작 실행
+        </span>
+        <span>
+          <i className="swatch is-craft-visits" /> 페이지 방문 (PV)
+        </span>
+        <span>
+          <i className="swatch is-craft-desecrate" /> 훼손 제작 · 공개
+        </span>
+      </div>
+    </div>
+  );
+};
+
 export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [auth, setAuth] = useState<AdminAuthStatus | null>(null);
   const [switchBusy, setSwitchBusy] = useState(false);
@@ -604,6 +783,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
   const [chartMode, setChartMode] = useState<"hourly" | "daily">("hourly");
   const [dbChartMode, setDbChartMode] = useState<"hourly" | "daily">("hourly");
+  const [craftChartMode, setCraftChartMode] = useState<"hourly" | "daily">("hourly");
   const [countryRange, setCountryRange] = useState<"today" | "24h" | "7d" | "14d">("24h");
   const [selectedCountry, setSelectedCountry] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<AdminPage>(() => readAdminPageFromLocation());
@@ -1104,6 +1284,10 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const dbFirstLabel = db?.firstObservedAt
     ? fmtIsoShort(db.firstObservedAt)
     : null;
+  const craft = overview?.craftUsage;
+  const craftSummary = craft?.summary;
+  const maxCraftAction24h = Math.max(1, ...(craft?.actions ?? []).map((a) => a.count24h));
+  const craftFirstLabel = craft?.firstObservedAt ? fmtIsoShort(craft.firstObservedAt) : null;
   const countries = overview?.countries;
   const countrySummary = countries?.summary;
   const countryFirstLabel = countries?.firstObservedAt
@@ -2134,6 +2318,188 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                     </div>
                   ))}
                 </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 4.5. 크래프팅 매니저(/craft) 사용 추이 */}
+        <section className="admin-panel admin-db-panel">
+          <div className="admin-panel-head">
+            <div className="admin-fb-title">
+              <Hammer size={15} color="var(--gold)" />
+              <h3>크래프팅 매니저 사용 추이 (/craft)</h3>
+              <span className="admin-pill tone-gold">
+                실시간 5분 {fmtNum(craftSummary?.activeVisitors5m)}명
+              </span>
+              <span className="admin-db-since">
+                {craftFirstLabel
+                  ? `수집 시작: ${craftFirstLabel} · 최근 14일 보존 · 봇 제외`
+                  : "크래프팅 페이지 방문 및 제작 실행부터 자동 집계됩니다"}
+              </span>
+            </div>
+            <div className="admin-seg">
+              <button
+                type="button"
+                className={craftChartMode === "hourly" ? "active" : ""}
+                onClick={() => setCraftChartMode("hourly")}
+              >
+                24시간 (시간별)
+              </button>
+              <button
+                type="button"
+                className={craftChartMode === "daily" ? "active" : ""}
+                onClick={() => setCraftChartMode("daily")}
+              >
+                14일 (일별)
+              </button>
+            </div>
+          </div>
+
+          <div className="admin-db-kpi-grid">
+            <div className="admin-db-kpi">
+              <span>오늘 크래프팅 방문 (PV / UV)</span>
+              <strong>
+                {fmtNum(craftSummary?.todayVisits)}{" "}
+                <small>/ {fmtNum(craftSummary?.todayUv)}명</small>
+              </strong>
+              <small>UTC 오늘 · 제작 실행 {fmtNum(craftSummary?.todayActions)}회</small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>최근 24시간 방문 · UV</span>
+              <strong>
+                {fmtNum(craftSummary?.visits24h)}{" "}
+                <small>· UV {fmtNum(craftSummary?.uv24h)}명</small>
+              </strong>
+              <small>
+                7일 방문 {fmtNum(craftSummary?.visits7d)} · UV {fmtNum(craftSummary?.uv7d)}명 · 모바일{" "}
+                {fmtPct(craftSummary?.mobileRatioPct24h)}
+              </small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>24시간 제작 실행 (훼손 포함)</span>
+              <strong className="gold">
+                {fmtNum(craftSummary?.actions24h)}{" "}
+                <small>회 · 7일 {fmtNum(craftSummary?.actions7d)}회</small>
+              </strong>
+              <small>
+                훼손 제작·공개 24h {fmtNum(craftSummary?.desecrate24h)}회 · 7일{" "}
+                {fmtNum(craftSummary?.desecrate7d)}회
+              </small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>시뮬레이션 · 아이템 연동 (24h)</span>
+              <strong>
+                시뮬 {fmtNum(craftSummary?.simulations24h)}{" "}
+                <small>· 반입 {fmtNum(craftSummary?.imports24h)}건</small>
+              </strong>
+              <small>
+                7일 자동굴림·MC {fmtNum(craftSummary?.simulations7d)}회 · 반입{" "}
+                {fmtNum(craftSummary?.imports7d)}건
+              </small>
+            </div>
+          </div>
+
+          <div className="admin-grid-2">
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>크래프팅 방문 · 제작 실행 추이</h4>
+                <span className="admin-subpanel-note">
+                  연타 배치 합산 · 페이지 진입 비컨 통합
+                </span>
+              </div>
+              <CraftUsageSvgChart
+                points={craftChartMode === "hourly" ? craft?.hourly ?? [] : craft?.daily ?? []}
+                mode={craftChartMode}
+              />
+            </div>
+
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>크래프팅 기능별 사용량 (24h / 7d)</h4>
+                <span className="admin-subpanel-note">실행 횟수 · 24h 순방문자(UV)</span>
+              </div>
+              <div className="admin-feature-list">
+                {(craft?.actions ?? []).length === 0 ? (
+                  <div className="admin-empty-box">아직 집계된 크래프팅 실행 내역이 없습니다.</div>
+                ) : (
+                  (craft?.actions ?? []).map((act) => {
+                    const pct = Math.round((act.count24h / maxCraftAction24h) * 100);
+                    return (
+                      <div key={act.event} className="admin-feature-row">
+                        <div className="admin-feature-meta">
+                          <span>{CRAFT_ACTION_LABELS[act.event] ?? act.event}</span>
+                          <strong>
+                            {fmtNum(act.count24h)}{" "}
+                            <small>
+                              (UV {fmtNum(act.uv24h)}) / 7일 {fmtNum(act.count7d)}
+                            </small>
+                          </strong>
+                        </div>
+                        <div className="admin-feature-track">
+                          <div className="admin-feature-fill is-craft" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="admin-grid-2">
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>인기 제작 베이스 Top 10 (최근 7일)</h4>
+                <span className="admin-subpanel-note">베이스 선택 · 아이템 반입 합산</span>
+              </div>
+              {(craft?.topBases ?? []).length === 0 ? (
+                <div className="admin-empty-box">아직 집계된 인기 제작 베이스가 없습니다.</div>
+              ) : (
+                <ol className="admin-db-top-list">
+                  {(craft?.topBases ?? []).map((base, idx) => (
+                    <li key={base.name}>
+                      <span className="rank">{idx + 1}</span>
+                      <span className="name">
+                        <strong>{base.nameKo || base.name}</strong>
+                        {base.nameKo && base.nameKo !== base.name && <small>{base.name}</small>}
+                      </span>
+                      <span className="cnt">
+                        <b>{fmtNum(base.count7d)}</b>
+                        <small>24h {fmtNum(base.count24h)}</small>
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>많이 쓴 화폐 · 뼈 · 에센스 Top 10 (최근 7일)</h4>
+                <span className="admin-subpanel-note">소모 화폐 · 징조 · 훼손 뼈 기준</span>
+              </div>
+              {(craft?.topTools ?? []).length === 0 ? (
+                <div className="admin-empty-box">아직 집계된 제작 화폐 사용 내역이 없습니다.</div>
+              ) : (
+                <ol className="admin-db-top-list">
+                  {(craft?.topTools ?? []).map((tool, idx) => (
+                    <li key={tool.toolId}>
+                      <span className="rank">{idx + 1}</span>
+                      <span className={`pill craft-${tool.category}`}>
+                        {CRAFT_TOOL_CATEGORY_LABELS[tool.category] ?? tool.category}
+                      </span>
+                      <span className="name">
+                        <strong>{tool.nameKo || tool.name}</strong>
+                        {tool.nameKo && tool.nameKo !== tool.name && <small>{tool.name}</small>}
+                      </span>
+                      <span className="cnt">
+                        <b>{fmtNum(tool.count7d)}</b>
+                        <small>24h {fmtNum(tool.count24h)}</small>
+                      </span>
+                    </li>
+                  ))}
+                </ol>
               )}
             </div>
           </div>

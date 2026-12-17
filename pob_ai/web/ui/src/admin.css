@@ -811,6 +811,52 @@
   background: linear-gradient(90deg, #38bdf8, #4ade80);
 }
 
+.swatch.is-craft-actions {
+  background: rgba(223, 190, 127, 0.72);
+}
+
+.swatch.is-craft-visits {
+  background: rgba(96, 165, 250, 0.68);
+}
+
+.swatch.is-craft-desecrate {
+  background: #86d136;
+}
+
+.admin-feature-fill.is-craft {
+  background: linear-gradient(90deg, #b88a44, #e5c37e);
+}
+
+.admin-db-top-list .pill.craft-currency {
+  color: #f0d08a;
+  border-color: rgba(212, 175, 102, 0.45);
+  background: rgba(212, 175, 102, 0.12);
+}
+
+.admin-db-top-list .pill.craft-desecrate {
+  color: #a6e35b;
+  border-color: rgba(134, 209, 54, 0.48);
+  background: rgba(102, 158, 34, 0.16);
+}
+
+.admin-db-top-list .pill.craft-essence {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.44);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.admin-db-top-list .pill.craft-omen {
+  color: #d8b4fe;
+  border-color: rgba(192, 132, 252, 0.45);
+  background: rgba(168, 85, 247, 0.14);
+}
+
+.admin-db-top-list .pill.craft-rune {
+  color: #fde68a;
+  border-color: rgba(245, 196, 81, 0.44);
+  background: rgba(245, 196, 81, 0.12);
+}
+
 .admin-db-sec-sub {
   display: flex;
   justify-content: space-between;
