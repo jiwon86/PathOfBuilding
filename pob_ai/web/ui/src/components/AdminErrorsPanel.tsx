@@ -5,11 +5,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   ExternalLink,
+  FileText,
   Loader2,
   RefreshCw,
   Search,
@@ -19,6 +22,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { ApiError, api } from "../api";
+import { copyTextToClipboard } from "../sessionStorage";
 import type {
   AdminClientFilter,
   AdminClientKind,
@@ -121,24 +125,38 @@ function formatErrorClientLabel(
   return { label: "PC 웹", cls: "is-web" };
 }
 
-function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
-  const detail = row.detail;
-  if (!detail || Object.keys(detail).length === 0) {
+export function renderDetailSection(
+  row: AdminErrorLogRow,
+  opts?: {
+    copiedClipboard?: boolean;
+    onCopyClipboard?: (text: string) => void;
+  },
+): React.ReactNode {
+  const detail = row.detail && Object.keys(row.detail).length > 0 ? row.detail : null;
+  const itemClipboard =
+    typeof row.itemClipboard === "string" && row.itemClipboard.trim().length > 0
+      ? row.itemClipboard
+      : null;
+  if (!detail && !itemClipboard) {
     return null;
   }
-  const unresolvedLines = Array.isArray(detail.unresolvedLines)
-    ? (detail.unresolvedLines as string[])
-    : [];
-  const droppedItems = Array.isArray(detail.droppedItems)
-    ? (detail.droppedItems as Array<{ slot?: string; item?: string }>)
-    : [];
-  const weapon1Skills = Array.isArray(detail.weapon1Skills)
-    ? (detail.weapon1Skills as string[])
-    : [];
+  const unresolvedLines =
+    detail && Array.isArray(detail.unresolvedLines)
+      ? (detail.unresolvedLines as string[])
+      : [];
+  const droppedItems =
+    detail && Array.isArray(detail.droppedItems)
+      ? (detail.droppedItems as Array<{ slot?: string; item?: string }>)
+      : [];
+  const weapon1Skills =
+    detail && Array.isArray(detail.weapon1Skills)
+      ? (detail.weapon1Skills as string[])
+      : [];
   const otherWeapons =
-    detail.otherWeapons && typeof detail.otherWeapons === "object"
+    detail && detail.otherWeapons && typeof detail.otherWeapons === "object"
       ? (detail.otherWeapons as Record<string, string | null>)
       : null;
+  const copiedClipboard = Boolean(opts?.copiedClipboard);
 
   return (
     <div className="admin-err-detail-box">
@@ -157,7 +175,7 @@ function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
           <b>클라이언트</b>{" "}
           {formatErrorClientLabel(row.clientKind, row.mobile, row.appVersion).label}
         </span>
-        {typeof detail.className === "string" && detail.className && (
+        {detail && typeof detail.className === "string" && detail.className && (
           <span>
             <b>직업</b> {detail.className}
             {typeof detail.ascendancy === "string" && detail.ascendancy !== "None"
@@ -166,53 +184,53 @@ function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
             {typeof detail.level === "number" ? ` Lv.${detail.level}` : ""}
           </span>
         )}
-        {typeof detail.sourceProvider === "string" && detail.sourceProvider && (
+        {detail && typeof detail.sourceProvider === "string" && detail.sourceProvider && (
           <span>
             <b>출처</b> {detail.sourceProvider}
           </span>
         )}
-        {typeof detail.fromCharImport === "boolean" && (
+        {detail && typeof detail.fromCharImport === "boolean" && (
           <span>
             <b>가져오기 유형</b>{" "}
             {detail.fromCharImport ? "캐릭터/poe.ninja (Unique ID)" : "일반 PoB XML"}
           </span>
         )}
-        {typeof detail.slot === "string" && detail.slot && (
+        {detail && typeof detail.slot === "string" && detail.slot && (
           <span>
             <b>슬롯</b> {detail.slot}
           </span>
         )}
-        {typeof detail.weapon2 === "string" && detail.weapon2 && (
+        {detail && typeof detail.weapon2 === "string" && detail.weapon2 && (
           <span>
             <b>보조무기</b> {detail.weapon2}
           </span>
         )}
-        {typeof detail.disableReason === "string" && detail.disableReason && (
+        {detail && typeof detail.disableReason === "string" && detail.disableReason && (
           <span>
             <b>비활성 사유</b> {detail.disableReason}
           </span>
         )}
-        {typeof detail.boundary === "string" && detail.boundary && (
+        {detail && typeof detail.boundary === "string" && detail.boundary && (
           <span>
             <b>영역</b> <code>{detail.boundary}</code>
           </span>
         )}
-        {typeof detail.component === "string" && detail.component && (
+        {detail && typeof detail.component === "string" && detail.component && (
           <span>
             <b>컴포넌트</b> <code>{detail.component}</code>
           </span>
         )}
-        {typeof detail.reason === "string" && detail.reason && (
+        {detail && typeof detail.reason === "string" && detail.reason && (
           <span>
             <b>원인</b> <code>{detail.reason}</code>
           </span>
         )}
-        {typeof detail.method === "string" && detail.method && (
+        {detail && typeof detail.method === "string" && detail.method && (
           <span>
             <b>메서드</b> <code>.{detail.method}()</code>
           </span>
         )}
-        {typeof detail.build === "string" && detail.build && (
+        {detail && typeof detail.build === "string" && detail.build && (
           <span>
             <b>빌드</b> <code>{detail.build}</code>
           </span>
@@ -229,6 +247,26 @@ function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {itemClipboard && (
+        <div className="admin-err-clipboard-box">
+          <div className="admin-err-clipboard-head">
+            <strong>
+              <FileText size={13} />
+              <span>실패한 아이템 원문 (메모·ID 제거 · 7일 후 자동 파기)</span>
+            </strong>
+            <button
+              type="button"
+              className={`admin-err-clipboard-copy ${copiedClipboard ? "is-copied" : ""}`}
+              onClick={() => opts?.onCopyClipboard?.(itemClipboard)}
+            >
+              {copiedClipboard ? <Check size={12} /> : <Copy size={12} />}
+              <span>{copiedClipboard ? "복사됨" : "원문 복사"}</span>
+            </button>
+          </div>
+          <pre className="admin-err-clipboard-pre">{itemClipboard}</pre>
         </div>
       )}
 
@@ -265,10 +303,12 @@ function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
         </div>
       )}
 
-      <details className="admin-err-raw-json">
-        <summary>원본 상세 JSON 보기</summary>
-        <pre>{JSON.stringify(detail, null, 2)}</pre>
-      </details>
+      {detail && (
+        <details className="admin-err-raw-json">
+          <summary>원본 상세 JSON 보기</summary>
+          <pre>{JSON.stringify(detail, null, 2)}</pre>
+        </details>
+      )}
     </div>
   );
 }
@@ -296,6 +336,8 @@ export const AdminErrorsPanel: React.FC<Props> = ({
   const [offset, setOffset] = useState(0);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [copiedClipboardId, setCopiedClipboardId] = useState<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   // 저장 빌드 이상 스캔 상태
   const [anomalyGame, setAnomalyGame] = useState<"all" | GameId>("poe2");
@@ -424,6 +466,27 @@ export const AdminErrorsPanel: React.FC<Props> = ({
     void loadLogs(true);
     void loadAnomalies(true);
   }, [refreshSeq, loadLogs, loadAnomalies]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyItemClipboard = useCallback(async (rowId: number, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopiedClipboardId(rowId);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedClipboardId((prev) => (prev === rowId ? null : prev));
+      copiedTimerRef.current = null;
+    }, 1800);
+  }, []);
 
   const hourly = summary?.hourly;
   const maxHourlyBar = useMemo(
@@ -593,7 +656,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
             <div className="admin-fb-title">
               <h3>실시간 에러·이상 로그 ({WINDOW_OPTIONS.find((w) => w.hours === hours)?.label ?? `${hours}시간`})</h3>
               <span className="admin-subpanel-note">
-                원시 IP·쿠키·원문 빌드 코드는 저장하지 않습니다
+                원시 IP·쿠키·원문 빌드 코드는 저장하지 않습니다 · 실패한 공식 게임 아이템 복사본은 메모·ID 제거 후 7일간 보관
               </span>
             </div>
             <div className="admin-errors-toolbar">
@@ -860,6 +923,16 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                       <div className="admin-err-row-msg">
                         <span>{row.message}</span>
                         <span className="admin-err-row-right">
+                          {typeof row.itemClipboard === "string" &&
+                            row.itemClipboard.trim().length > 0 && (
+                              <span
+                                className="admin-err-clipboard-badge"
+                                title="정제된 실패 아이템 원문이 보관되어 있습니다"
+                              >
+                                <FileText size={10} />
+                                <span>원문</span>
+                              </span>
+                            )}
                           {row.country && (
                             <span className="admin-country-code-pill is-sm">
                               {row.country}
@@ -872,7 +945,10 @@ export const AdminErrorsPanel: React.FC<Props> = ({
 
                     {isOpen && (
                       <div className="admin-err-row-body">
-                        {renderDetailSection(row)}
+                        {renderDetailSection(row, {
+                          copiedClipboard: copiedClipboardId === row.id,
+                          onCopyClipboard: (text) => void handleCopyItemClipboard(row.id, text),
+                        })}
                         <div className="admin-err-row-links">
                           {row.sessionId && (
                             <a

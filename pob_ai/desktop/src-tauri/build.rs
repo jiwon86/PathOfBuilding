@@ -37,6 +37,8 @@ fn main() {
             "overlay_hide_passive_hud",
             "overlay_set_passive_hud_click_through",
             "overlay_set_passive_hud_hotkey",
+            "overlay_set_craft_hotkey",
+            "overlay_open_craft_item",
             "overlay_get_update_status",
             "overlay_check_update",
             "overlay_install_update",

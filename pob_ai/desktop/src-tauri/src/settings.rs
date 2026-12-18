@@ -1,8 +1,8 @@
 //! User preferences shared by the overlay, public window and tray.
 
 use crate::hotkey::{
-    parse_hotkey_string, DEFAULT_HOTKEY_TEXT, DEFAULT_PASSIVE_HUD_HOTKEY_TEXT,
-    DEFAULT_TOGGLE_HOTKEY_TEXT,
+    parse_hotkey_string, DEFAULT_CRAFT_HOTKEY_TEXT, DEFAULT_HOTKEY_TEXT,
+    DEFAULT_PASSIVE_HUD_HOTKEY_TEXT, DEFAULT_TOGGLE_HOTKEY_TEXT,
 };
 use crate::security::app_data_dir;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -76,12 +76,18 @@ pub struct WindowBounds {
     pub height: u32,
 }
 
+fn default_craft_hotkey() -> String {
+    DEFAULT_CRAFT_HOTKEY_TEXT.into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DesktopSettings {
     pub hotkey: String,
     pub toggle_app_hotkey: String,
     pub passive_hud_hotkey: String,
+    #[serde(default = "default_craft_hotkey")]
+    pub craft_hotkey: String,
     pub settings: OverlayAppSettings,
     pub window_bounds: BTreeMap<String, WindowBounds>,
 }
@@ -92,6 +98,7 @@ impl Default for DesktopSettings {
             hotkey: DEFAULT_HOTKEY_TEXT.into(),
             toggle_app_hotkey: DEFAULT_TOGGLE_HOTKEY_TEXT.into(),
             passive_hud_hotkey: DEFAULT_PASSIVE_HUD_HOTKEY_TEXT.into(),
+            craft_hotkey: DEFAULT_CRAFT_HOTKEY_TEXT.into(),
             settings: OverlayAppSettings::default(),
             window_bounds: BTreeMap::new(),
         }
@@ -99,8 +106,7 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
-    // Before the HUD existed, either action could own Ctrl+Shift+T. Keep both
-    // user bindings and give the new action an unused default on upgrade.
+    // 패시브 HUD 도입 이전 2키 설정 업그레이드 시 기존 바인딩을 보존하고 미사용 기본값을 배정한다.
     fn add_hud_binding(&mut self) -> Result<(), String> {
         let price = parse_hotkey_string(&self.hotkey)?.1;
         let toggle = parse_hotkey_string(&self.toggle_app_hotkey)?.1;
@@ -116,6 +122,24 @@ impl DesktopSettings {
         Ok(())
     }
 
+    // 크래프팅 단축키 도입 이전 2~3키 설정 업그레이드 시 기존 바인딩과 겹치지 않는 첫 후보를 자동 배정한다.
+    fn add_craft_binding(&mut self) -> Result<(), String> {
+        let price = parse_hotkey_string(&self.hotkey)?.1;
+        let toggle = parse_hotkey_string(&self.toggle_app_hotkey)?.1;
+        let tree = parse_hotkey_string(&self.passive_hud_hotkey)?.1;
+        self.craft_hotkey = [
+            DEFAULT_CRAFT_HOTKEY_TEXT,
+            "Ctrl+Shift+E",
+            "Alt+E",
+            "F11",
+        ]
+        .into_iter()
+        .find(|key| *key != price && *key != toggle && *key != tree)
+        .ok_or("크래프팅 바로 열기에 지정할 수 있는 단축키가 없습니다.")?
+        .into();
+        Ok(())
+    }
+
     fn normalize(&mut self) -> Result<(), String> {
         if !matches!(self.settings.lang.as_str(), "ko" | "en" | "ja") {
             return Err("지원하지 않는 앱 언어입니다.".into());
@@ -123,11 +147,17 @@ impl DesktopSettings {
         self.hotkey = parse_hotkey_string(&self.hotkey)?.1;
         self.toggle_app_hotkey = parse_hotkey_string(&self.toggle_app_hotkey)?.1;
         self.passive_hud_hotkey = parse_hotkey_string(&self.passive_hud_hotkey)?.1;
-        if self.hotkey == self.toggle_app_hotkey
-            || self.passive_hud_hotkey == self.hotkey
-            || self.passive_hud_hotkey == self.toggle_app_hotkey
-        {
-            return Err("각 기능에 서로 다른 단축키를 지정해 주세요.".into());
+        self.craft_hotkey = parse_hotkey_string(&self.craft_hotkey)?.1;
+        let keys = [
+            self.hotkey.as_str(),
+            self.toggle_app_hotkey.as_str(),
+            self.passive_hud_hotkey.as_str(),
+            self.craft_hotkey.as_str(),
+        ];
+        for i in 0..keys.len() {
+            if keys[i + 1..].contains(&keys[i]) {
+                return Err("각 기능에 서로 다른 단축키를 지정해 주세요.".into());
+            }
         }
         self.settings.passive_hud_opacity = self.settings.passive_hud_opacity.clamp(40, 100);
         Ok(())
@@ -160,10 +190,14 @@ impl SettingsStore {
         let path = self.dir.join("settings.json");
         if let Some(saved) = read_settings::<serde_json::Value>(&path)? {
             let needs_hud_binding = saved.get("passiveHudHotkey").is_none();
+            let needs_craft_binding = saved.get("craftHotkey").is_none();
             let mut current: DesktopSettings =
                 serde_json::from_value(saved).map_err(|_| "앱 설정 형식 오류")?;
             if needs_hud_binding {
                 current.add_hud_binding()?;
+            }
+            if needs_craft_binding {
+                current.add_craft_binding()?;
             }
             current.normalize()?;
             return Ok(current);
@@ -186,6 +220,7 @@ impl SettingsStore {
                 }
                 current.hotkey = price;
                 current.add_hud_binding()?;
+                current.add_craft_binding()?;
             }
         }
         Ok(current)
@@ -316,17 +351,19 @@ mod tests {
         let old = root.path().join("POB AGENT Overlay");
         fs::create_dir(&old).unwrap();
         let legacy = old.join("settings.json");
-        for (binding, price, toggle, tree) in [
-            ("alt+e", "Alt+E", "Ctrl+Shift+P", "Ctrl+Shift+T"),
-            ("F8", "Ctrl+D", "Ctrl+Shift+P", "Ctrl+Shift+T"),
-            ("Shift+Ctrl+P", "Ctrl+Shift+P", "Ctrl+D", "Ctrl+Shift+T"),
-            ("Shift+Ctrl+T", "Ctrl+Shift+T", "Ctrl+Shift+P", "Ctrl+D"),
+        for (binding, price, toggle, tree, craft) in [
+            ("alt+e", "Alt+E", "Ctrl+Shift+P", "Ctrl+Shift+T", "Ctrl+Alt+D"),
+            ("F8", "Ctrl+D", "Ctrl+Shift+P", "Ctrl+Shift+T", "Ctrl+Alt+D"),
+            ("Shift+Ctrl+P", "Ctrl+Shift+P", "Ctrl+D", "Ctrl+Shift+T", "Ctrl+Alt+D"),
+            ("Shift+Ctrl+T", "Ctrl+Shift+T", "Ctrl+Shift+P", "Ctrl+D", "Ctrl+Alt+D"),
+            ("alt+ctrl+d", "Ctrl+Alt+D", "Ctrl+Shift+P", "Ctrl+Shift+T", "Ctrl+Shift+E"),
         ] {
             fs::write(&legacy, json!({"hotkey": binding}).to_string()).unwrap();
             let config = store.load().unwrap();
             assert_eq!(config.hotkey, price);
             assert_eq!(config.toggle_app_hotkey, toggle);
             assert_eq!(config.passive_hud_hotkey, tree);
+            assert_eq!(config.craft_hotkey, craft);
         }
         let before = fs::read(&legacy).unwrap();
         store.save(&DesktopSettings::default()).unwrap();
@@ -353,12 +390,63 @@ mod tests {
         assert_eq!(config.hotkey, "Ctrl+D");
         assert_eq!(config.toggle_app_hotkey, "Ctrl+Shift+T");
         assert_eq!(config.passive_hud_hotkey, "Ctrl+Shift+P");
+        assert_eq!(config.craft_hotkey, "Ctrl+Alt+D");
         assert_eq!(config.settings.lang, "ja");
         assert_eq!(config.settings.passive_hud_opacity, 86);
         for key in ["Ctrl+Shift+T", "Ctrl+D", "F8", ""] {
             saved["passiveHudHotkey"] = json!(key);
             fs::write(&path, saved.to_string()).unwrap();
             assert!(store.load().is_err());
+        }
+    }
+
+    #[test]
+    fn three_key_upgrade_migrates_craft_hotkey_without_conflict_and_rejects_explicit_duplicates() {
+        let root = tempdir().unwrap();
+        let store = SettingsStore {
+            dir: root.path().to_owned(),
+        };
+        let path = store.dir.join("settings.json");
+
+        // 기존 3키 설정에 craftHotkey가 없으면 기본값(Ctrl+Alt+D)을 자동 배정한다.
+        let basic = json!({
+            "hotkey": "Ctrl+D",
+            "toggleAppHotkey": "Ctrl+Shift+P",
+            "passiveHudHotkey": "Ctrl+Shift+T",
+        });
+        fs::write(&path, basic.to_string()).unwrap();
+        assert_eq!(store.load().unwrap().craft_hotkey, "Ctrl+Alt+D");
+
+        // 기존 바인딩이 Ctrl+Alt+D를 점유 중이면 다음 후보(Ctrl+Shift+E)를 배정한다.
+        let occupied_first = json!({
+            "hotkey": "Alt+Control+KeyD",
+            "toggleAppHotkey": "Ctrl+Shift+P",
+            "passiveHudHotkey": "Ctrl+Shift+T",
+        });
+        fs::write(&path, occupied_first.to_string()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.hotkey, "Ctrl+Alt+D");
+        assert_eq!(loaded.craft_hotkey, "Ctrl+Shift+E");
+
+        // 앞선 3개 후보가 모두 사용 중이면 4번째 후보(F11)를 배정한다.
+        let occupied_three = json!({
+            "hotkey": "Ctrl+Alt+D",
+            "toggleAppHotkey": "Ctrl+Shift+E",
+            "passiveHudHotkey": "Alt+E",
+        });
+        fs::write(&path, occupied_three.to_string()).unwrap();
+        assert_eq!(store.load().unwrap().craft_hotkey, "F11");
+
+        // 명시적으로 중복되거나 잘못된 craftHotkey는 거부한다.
+        let mut explicit = json!({
+            "hotkey": "Ctrl+D",
+            "toggleAppHotkey": "Ctrl+Shift+P",
+            "passiveHudHotkey": "Ctrl+Shift+T",
+        });
+        for invalid in ["Ctrl+D", "Ctrl+Shift+P", "Ctrl+Shift+T", "F8", ""] {
+            explicit["craftHotkey"] = json!(invalid);
+            fs::write(&path, explicit.to_string()).unwrap();
+            assert!(store.load().is_err(), "craftHotkey={invalid}");
         }
     }
 
@@ -393,6 +481,7 @@ mod tests {
             hotkey: "Alt+E".into(),
             toggle_app_hotkey: "F2".into(),
             passive_hud_hotkey: "Alt+T".into(),
+            craft_hotkey: "F11".into(),
             ..Default::default()
         };
         config.window_bounds.insert(
@@ -428,6 +517,7 @@ mod tests {
         assert_eq!(saved["hotkey"], "Alt+E");
         assert_eq!(saved["toggleAppHotkey"], "F2");
         assert_eq!(saved["passiveHudHotkey"], "Alt+T");
+        assert_eq!(saved["craftHotkey"], "F11");
         assert_eq!(saved["windowBounds"]["overlay"]["x"], -1800);
         assert_eq!(saved["windowBounds"]["tree_hud"]["width"], 380);
         assert_eq!(
@@ -471,7 +561,7 @@ mod tests {
             assert!(serde_json::from_value::<OverlayAppSettingsPatch>(input).is_err());
         }
         let expected_saved = current.clone();
-        for toggle in ["Ctrl+C", "control+KeyD", "Shift+Ctrl+KeyT"] {
+        for toggle in ["Ctrl+C", "control+KeyD", "Shift+Ctrl+KeyT", "Alt+Ctrl+KeyD"] {
             current.toggle_app_hotkey = toggle.into();
             assert!(store.save(&current).is_err());
         }

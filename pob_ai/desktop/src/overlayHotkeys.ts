@@ -1,14 +1,16 @@
-// 데스크톱 오버레이 전역 단축키(시세 확인 · POB AGENT 창 · 패시브 가이드 HUD) 정규화 및 PoE/OS 충돌 검증 유틸리티.
+// 데스크톱 오버레이 전역 단축키(시세 확인 · 크래프팅 바로 열기 · POB AGENT 창 · 패시브 가이드 HUD) 정규화 및 PoE/OS 충돌 검증 유틸리티.
 
 export const DEFAULT_PRICE_HOTKEY = "Ctrl+D";
 export const DEFAULT_TOGGLE_APP_HOTKEY = "Ctrl+Shift+P";
 export const DEFAULT_PASSIVE_HUD_HOTKEY = "Ctrl+Shift+T";
+export const DEFAULT_CRAFT_HOTKEY = "Ctrl+Alt+D";
 
 export const PRICE_HOTKEY_PRESETS = ["Ctrl+D", "Alt+D", "Ctrl+Shift+D", "F2"] as const;
 export const TOGGLE_APP_HOTKEY_PRESETS = ["Ctrl+Shift+P", "Ctrl+Alt+P", "F9", "Alt+P"] as const;
 export const PASSIVE_HUD_HOTKEY_PRESETS = ["Ctrl+Shift+T", "Ctrl+Alt+T", "F10", "Alt+T"] as const;
+export const CRAFT_HOTKEY_PRESETS = ["Ctrl+Alt+D", "Ctrl+Shift+E", "Alt+E", "F11"] as const;
 
-export type HotkeyTarget = "price" | "toggleApp" | "passiveHud";
+export type HotkeyTarget = "price" | "toggleApp" | "passiveHud" | "craft";
 export type OverlayLang = "ko" | "en" | "ja";
 
 function resolveLang(langOrIsKo: boolean | OverlayLang): OverlayLang {

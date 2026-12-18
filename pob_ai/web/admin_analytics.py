@@ -34,7 +34,9 @@ from .admin_db_usage import (
     validate_db_fetch_args,
     validate_db_view_args,
 )
+from .admin_engagement import ScreenSample, initialize_engagement_schema, query_engagement
 from .admin_error_logs import (
+    ITEM_CLIPBOARD_RETENTION_SECONDS,
     initialize_error_logs_schema,
     insert_error_log,
     prune_error_logs,
@@ -477,14 +479,25 @@ def _bucket_start(timestamp: float, period: int) -> int:
     return floor(timestamp) // period * period
 
 
-def _latest_day(db: sqlite3.Connection) -> int | None:
-    return db.execute("SELECT MAX(day) FROM daily_keys").fetchone()[0]
+def _rotation_state(db: sqlite3.Connection, now: float) -> tuple[int | None, bool]:
+    # 만료 여부는 클립보드가 남은 행만 포함하는 시간 인덱스에서 확인한다.
+    latest, expired = db.execute(
+        """SELECT MAX(day), EXISTS (
+               SELECT 1 FROM error_logs
+               WHERE item_clipboard IS NOT NULL AND occurred_at <= ?
+           ) FROM daily_keys""",
+        (now - ITEM_CLIPBOARD_RETENTION_SECONDS,),
+    ).fetchone()
+    return latest, bool(expired)
 
 
-def _rotate(db: sqlite3.Connection, day: int) -> int:
+def _rotate(db: sqlite3.Connection, day: int, now: float) -> int:
     """Advance retention under the caller's write lock, including on an idle dashboard."""
-    latest = _latest_day(db)
+    latest, expired = _rotation_state(db, now)
+    clipboard_cutoff = now - ITEM_CLIPBOARD_RETENTION_SECONDS
     if latest is not None and latest >= day:
+        if expired:
+            prune_error_logs(db, None, clipboard_cutoff=clipboard_cutoff)
         return latest
     db.execute("PRAGMA secure_delete=ON")
     db.execute("INSERT INTO daily_keys(day) VALUES (?)", (day,))
@@ -495,10 +508,22 @@ def _rotate(db: sqlite3.Connection, day: int) -> int:
     db.execute(
         "DELETE FROM bot_hits WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
     )
+    db.execute(
+        "DELETE FROM engagement WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
+    )
     prune_db_usage(db, day - _HISTORY_DAYS * _DAY)
     prune_craft_usage(db, day - _HISTORY_DAYS * _DAY)
-    prune_error_logs(db, day - _HISTORY_DAYS * _DAY)
+    prune_error_logs(db, day - _HISTORY_DAYS * _DAY, clipboard_cutoff=clipboard_cutoff)
     return day
+
+
+def _rotate_before_read(db: sqlite3.Connection, now: float) -> None:
+    today = _bucket_start(now, _DAY)
+    latest, expired = _rotation_state(db, now)
+    if expired or (latest is not None and latest < today):
+        db.execute("BEGIN IMMEDIATE")
+        _rotate(db, today, now)
+        db.commit()
 
 
 def _visitor(db: sqlite3.Connection, day: int, peer: str) -> bytes:
@@ -619,6 +644,7 @@ class AnalyticsStore:
             )
             initialize_db_usage_schema(db)
             initialize_craft_usage_schema(db)
+            initialize_engagement_schema(db)
             initialize_error_logs_schema(db)
 
     @contextmanager
@@ -679,7 +705,7 @@ class AnalyticsStore:
         day = _bucket_start(stamp, _DAY)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            latest = _rotate(db, day)
+            latest = _rotate(db, day, stamp)
             if day < latest - _HISTORY_DAYS * _DAY:
                 raise ValueError(
                     "Observation falls outside the analytics retention window"
@@ -713,6 +739,24 @@ class AnalyticsStore:
                 ),
             )
 
+    def record_engagement(
+        self, *, peer: str, samples: list[ScreenSample], now: float | None = None
+    ) -> None:
+        """Persist a validated batch without turning time reports into pageviews or edits."""
+        stamp = time.time() if now is None else now
+        day = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = _rotate(db, day, stamp)
+            if day < latest - _DAY:
+                raise ValueError("Observation predates the retained daily visitor keys")
+            visitor = _visitor(db, day, peer) if peer else None
+            db.executemany(
+                """INSERT INTO engagement (occurred_at, visitor, screen, views, active_ms)
+                   VALUES (?, ?, ?, ?, ?)""",
+                [(stamp, visitor, *sample) for sample in samples],
+            )
+
     def record_db_view(
         self,
         *,
@@ -732,7 +776,7 @@ class AnalyticsStore:
         day = _bucket_start(stamp, _DAY)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            latest = _rotate(db, day)
+            latest = _rotate(db, day, stamp)
             if day < latest - _HISTORY_DAYS * _DAY:
                 raise ValueError(
                     "Observation falls outside the analytics retention window"
@@ -768,7 +812,7 @@ class AnalyticsStore:
         day = _bucket_start(stamp, _DAY)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            latest = _rotate(db, day)
+            latest = _rotate(db, day, stamp)
             if day < latest - _HISTORY_DAYS * _DAY:
                 raise ValueError(
                     "Observation falls outside the analytics retention window"
@@ -815,7 +859,7 @@ class AnalyticsStore:
         day = _bucket_start(stamp, _DAY)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            latest = _rotate(db, day)
+            latest = _rotate(db, day, stamp)
             if day < latest - _HISTORY_DAYS * _DAY:
                 raise ValueError(
                     "Observation falls outside the analytics retention window"
@@ -873,7 +917,7 @@ class AnalyticsStore:
         day = _bucket_start(stamp, _DAY)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            latest = _rotate(db, day)
+            latest = _rotate(db, day, stamp)
             if day < latest - _HISTORY_DAYS * _DAY:
                 raise ValueError(
                     "Observation falls outside the analytics retention window"
@@ -901,6 +945,7 @@ class AnalyticsStore:
         app_version: str | None = None,
         session_id: str | None = None,
         detail: dict[str, Any] | None = None,
+        item_clipboard: str | None = None,
         now: float | None = None,
     ) -> None:
         """실시간 API 에러·아이템 차단·빌드 이상 이벤트를 정제된 형태로 저장한다."""
@@ -908,7 +953,7 @@ class AnalyticsStore:
         day = _bucket_start(stamp, _DAY)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            latest = _rotate(db, day)
+            latest = _rotate(db, day, stamp)
             if day < latest - _HISTORY_DAYS * _DAY:
                 raise ValueError(
                     "Observation falls outside the analytics retention window"
@@ -931,12 +976,32 @@ class AnalyticsStore:
                 session_id=session_id,
                 message=message,
                 detail=detail,
+                item_clipboard=item_clipboard,
             )
+
+    def expire_item_clipboards(self, now: float | None = None) -> float:
+        """유휴 서버에서도 만료분을 제거하고 다음 확인까지의 초를 반환한다."""
+        if not self._path.is_file():
+            return _DAY
+        stamp = time.time() if now is None else now
+        cutoff = stamp - ITEM_CLIPBOARD_RETENTION_SECONDS
+        oldest_sql = (
+            "SELECT MIN(occurred_at) FROM error_logs WHERE item_clipboard IS NOT NULL"
+        )
+        with self._connection() as db:
+            oldest = db.execute(oldest_sql).fetchone()[0]
+            if oldest is not None and oldest <= cutoff:
+                db.execute("BEGIN IMMEDIATE")
+                prune_error_logs(db, None, clipboard_cutoff=cutoff)
+                oldest = db.execute(oldest_sql).fetchone()[0]
+        # 새로 들어올 원문은 7일 뒤 만료되므로 빈 저장소에는 일일 확인만 필요하다.
+        return _DAY if oldest is None else min(_DAY, oldest - cutoff)
 
     def error_log_counts_24h(self, now: float | None = None) -> dict[str, int]:
         """관리자 탭 배지 표시에 쓸 최근 24시간 에러·이상 건수를 반환한다."""
         stamp = time.time() if now is None else now
         with self._connection() as db:
+            _rotate_before_read(db, stamp)
             db.execute("BEGIN")
             return query_error_log_counts_24h(db, stamp)
 
@@ -955,13 +1020,8 @@ class AnalyticsStore:
     ) -> dict[str, Any]:
         """관리자 에러 로그 탭의 필터링된 목록과 요약 통계를 조회한다."""
         stamp = time.time() if now is None else now
-        today = _bucket_start(stamp, _DAY)
         with self._connection() as db:
-            latest = _latest_day(db)
-            if latest is not None and latest < today:
-                db.execute("BEGIN IMMEDIATE")
-                _rotate(db, today)
-                db.commit()
+            _rotate_before_read(db, stamp)
             db.execute("BEGIN")
             return run_error_logs_query(
                 db,
@@ -999,11 +1059,7 @@ class AnalyticsStore:
             "week_ago": stamp - 7 * _DAY,
         }
         with self._connection() as db:
-            latest = _latest_day(db)
-            if latest is not None and latest < today:
-                db.execute("BEGIN IMMEDIATE")
-                _rotate(db, today)
-                db.commit()
+            _rotate_before_read(db, stamp)
             db.execute("BEGIN")
             summary = dict(
                 db.execute(
@@ -1048,14 +1104,19 @@ class AnalyticsStore:
                 row["name"]: dict(row)
                 for row in db.execute(
                     """
-                    SELECT feature AS name, COUNT(*) FILTER (WHERE occurred_at >= :day_ago)
-                               AS count24h, COUNT(*) AS count7d
+                    SELECT feature AS name,
+                           COUNT(*) FILTER (WHERE occurred_at >= :day_ago) AS count24h,
+                           COUNT(*) AS count7d,
+                           COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :day_ago)
+                               AS uv24h,
+                           COUNT(DISTINCT visitor) AS uv7d
                     FROM events WHERE occurred_at BETWEEN :week_ago AND :now
                         AND feature IS NOT NULL GROUP BY feature
                     """,
                     bounds,
                 )
             }
+            engagement = query_engagement(db, bounds)
             db_usage = query_db_usage_overview(
                 db,
                 stamp,
@@ -1091,9 +1152,12 @@ class AnalyticsStore:
             "hourly": hourly,
             "daily": daily,
             "features": [
-                feature_counts.get(name, {"name": name, "count24h": 0, "count7d": 0})
+                feature_counts.get(
+                    name, {"name": name, "count24h": 0, "count7d": 0, "uv24h": 0, "uv7d": 0}
+                )
                 for name in _FEATURES
             ],
+            "engagement": engagement,
             "dbUsage": db_usage,
             "craftUsage": craft_usage,
             "countries": countries,

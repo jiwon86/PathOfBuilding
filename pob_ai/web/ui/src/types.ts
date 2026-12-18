@@ -2146,6 +2146,8 @@ export interface AdminErrorLogRow {
   sessionId: string | null;
   message: string;
   detail: Record<string, unknown> | null;
+  /** 실패한 공식 인게임 아이템 정제 복사본(메모·고유 ID 제거, 7일 후 자동 파기) */
+  itemClipboard?: string | null;
 }
 
 export interface AdminErrorLogsSummary {

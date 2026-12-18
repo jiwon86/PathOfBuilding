@@ -7,6 +7,7 @@ import gzip
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 import zlib
@@ -20,10 +21,14 @@ from pob_ai.web import create_app
 from pob_ai.web.admin_analytics import AnalyticsStore
 from pob_ai.web.admin_error_logs import (
     EmptyWeaponSwapTracker,
+    attach_item_clipboard,
     audit_session_rows_for_anomalies,
     detect_import_anomalies,
+    initialize_error_logs_schema,
     parse_client_error_report,
+    query_error_logs,
     sanitize_detail,
+    sanitize_item_clipboard_for_log,
     sanitize_log_path,
     snapshot_forensics,
 )
@@ -233,6 +238,262 @@ def test_error_log_store_query_counts_and_privacy(tmp_path: Path) -> None:
             "secret-raw-item-marker",
         ):
             assert marker.encode() not in persisted, path.name
+
+
+_UNRESOLVED_MOD = "미해석 효과 +37"
+_ITEM_CLIPBOARD = (
+    "아이템 종류: 반지\n아이템 희귀도: 희귀\n폭풍의 고리\n루비 반지\n--------\n"
+    f"아이템 레벨: 75\n--------\n{_UNRESOLVED_MOD}"
+)
+
+
+def test_item_clipboard_redacts_metadata_and_only_keeps_admitted_lines() -> None:
+    private = [
+        " Unique ID: private-id",
+        "nOte: price",
+        "메모：비공개",
+        "メモ: コメント",
+        "備註: 私人",
+        "Заметка: личный",
+        "Uni\u200bque ID: hidden",
+        "Note\x01: abc",
+    ]
+    raw = (
+        _ITEM_CLIPBOARD.replace("\n", "\r\n")
+        + "\u2028"
+        + "\r\n".join(private + ["--------", "메모: ~price 2 divine"])
+    )
+    meta = {"detail": {"slot": "Ring 1"}}
+    attach_item_clipboard(
+        meta,
+        raw,
+        {
+            "blockCategory": "unrecognized_mod",
+            "unresolvedLines": [*private, _UNRESOLVED_MOD, "other text"],
+        },
+    )
+    assert meta == {
+        "item_clipboard": _ITEM_CLIPBOARD,
+        "detail": {"slot": "Ring 1", "unresolvedLines": [_UNRESOLVED_MOD]},
+    }
+    assert (
+        sanitize_item_clipboard_for_log(_ITEM_CLIPBOARD + "\n힘\x01 +3")
+        == _ITEM_CLIPBOARD + "\n힘 +3"
+    )
+    for extra in (
+        "Authorization: Bearer private",
+        "https://example.invalid/abc",
+        "name@example.invalid",
+    ):
+        assert sanitize_item_clipboard_for_log(_ITEM_CLIPBOARD + "\n" + extra) is None
+    assert (
+        sanitize_detail(
+            {
+                "raw": raw,
+                "xml": raw,
+                "code": raw,
+                "itemClipboard": raw,
+                "unresolvedLines": private,
+            }
+        )
+        is None
+    )
+    assert "private-id" not in (
+        sanitize_detail({"other": [{"nested": {"item_clipboard": raw}}]}) or ""
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("blockCategory", "header_missing"),
+        ("blockCategory", "partial_item_copy"),
+        ("blockCategory", "single_mod_line"),
+        ("blockCategory", "unsupported_language"),
+        ("reasonCode", "partial_item_copy"),
+        ("reasonCode", "single_mod_line"),
+        ("reason", "unsupported_language"),
+    ],
+)
+def test_item_clipboard_never_overrides_blocked_copy_reasons(
+    key: str, reason: str
+) -> None:
+    meta: dict[str, Any] = {}
+    attach_item_clipboard(
+        meta, _ITEM_CLIPBOARD, {key: reason, "unresolvedLines": [_UNRESOLVED_MOD]}
+    )
+    assert not meta
+
+
+def test_item_clipboard_limits_bytes_lines_and_preserves_other_diagnostics() -> None:
+    lines = [f"{i}번째 오류" for i in range(100)]
+    excerpt = sanitize_item_clipboard_for_log(_ITEM_CLIPBOARD + "\n" + "\n".join(lines))
+    assert excerpt and len(excerpt.splitlines()) == 80
+    encoded = sanitize_detail({"unresolvedLines": lines}, item_clipboard=excerpt)
+    assert encoded and json.loads(encoded)["unresolvedLines"] == lines[:12]
+    long = [str(i) + "힘" * 250 for i in range(12)]
+    raw = _ITEM_CLIPBOARD + "\n" + "\n".join(long)
+    excerpt = sanitize_item_clipboard_for_log(raw)
+    assert excerpt and raw.startswith(excerpt) and 4094 <= len(excerpt.encode()) <= 4096
+    detail = {"unresolvedLines": long, "traceId": "trace", "release": "normalizer"}
+    encoded = sanitize_detail(detail, item_clipboard=excerpt)
+    assert encoded and len(encoded.encode()) <= 4096
+    parsed = json.loads(encoded)
+    assert parsed["traceId"] == "trace" and parsed["release"] == "normalizer"
+    assert parsed["unresolvedLines"] and all(
+        len(line) <= 240 for line in parsed["unresolvedLines"]
+    )
+
+
+def test_error_logs_add_nullable_clipboard_to_existing_rows() -> None:
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute(
+            """CREATE TABLE error_logs (
+                   id INTEGER PRIMARY KEY, occurred_at REAL, level TEXT,
+                   category TEXT, client_kind TEXT, app_version TEXT, detail_json TEXT
+               )"""
+        )
+        db.execute(
+            "INSERT INTO error_logs (detail_json) VALUES (?)", ('{"slot":"Helmet"}',)
+        )
+        initialize_error_logs_schema(db)
+        initialize_error_logs_schema(db)
+        assert db.execute(
+            "SELECT detail_json, item_clipboard FROM error_logs"
+        ).fetchall() == [('{"slot":"Helmet"}', None)]
+
+
+def test_error_log_clipboard_requires_an_item_and_an_eligible_error(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+    for category, code, clipboard in (
+        ("client_error", "ui_render_error", _ITEM_CLIPBOARD),
+        ("server_error", "other_error", _ITEM_CLIPBOARD),
+        ("item_error", "item_normalization_blocked", "invalid clipboard"),
+        ("item_error", "item_normalization_blocked", None),
+    ):
+        store.record_error_log(
+            level="error",
+            category=category,
+            code=code,
+            message="오류",
+            item_clipboard=clipboard,
+            detail={
+                "itemClipboard": _ITEM_CLIPBOARD,
+                "item_clipboard": _ITEM_CLIPBOARD,
+                "unresolvedLines": [_UNRESOLVED_MOD],
+                "unresolvedCount": 1,
+            },
+        )
+    store.record_error_log(
+        level="warn",
+        category="item_error",
+        code="item_normalization_blocked",
+        message="오류",
+        item_clipboard=_ITEM_CLIPBOARD,
+        detail={
+            "blockCategory": "partial_item_copy",
+            "unresolvedLines": [_UNRESOLVED_MOD],
+        },
+    )
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute(
+            "SELECT item_clipboard, detail_json FROM error_logs ORDER BY id"
+        ).fetchall() == [(None, '{"unresolvedCount":1}')] * 4 + [
+            (None, '{"blockCategory":"partial_item_copy"}')
+        ]
+
+
+def test_error_log_clipboard_expires_after_seven_days_in_search_and_storage(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+    stamp = 1_780_000_000.25
+    expiry = stamp + 7 * 86400
+    store.record_error_log(
+        level="warn",
+        category="item_error",
+        code="item_normalization_blocked",
+        message="아이템 해석 실패",
+        item_clipboard=_ITEM_CLIPBOARD,
+        detail={"unresolvedCount": 1, "unresolvedLines": [_UNRESOLVED_MOD]},
+        now=stamp,
+    )
+    # 만료와 같은 UTC 날짜에 이미 일일 정리가 끝난 뒤에도 초 단위로 만료한다.
+    fresh = store.query_error_logs(hours=336, now=expiry - 0.01)["items"][0]
+    assert fresh["itemClipboard"] == _ITEM_CLIPBOARD
+    assert fresh["detail"] == {
+        "unresolvedCount": 1,
+        "unresolvedLines": [_UNRESOLVED_MOD],
+    }
+    path = tmp_path / "analytics.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        # DB 정리 전에도 목록과 검색 결과에서 만료된 줄을 볼 수 없다.
+        masked = query_error_logs(db, expiry, hours=336)["items"][0]
+        assert masked["itemClipboard"] is None
+        assert masked["detail"] == {"unresolvedCount": 1}
+        assert query_error_logs(db, expiry, hours=336, q=_UNRESOLVED_MOD)["total"] == 0
+        assert (
+            db.execute("SELECT item_clipboard FROM error_logs").fetchone()[0]
+            == _ITEM_CLIPBOARD
+        )
+
+    # 새 프로세스의 첫 조회로도 저장소에서 두 필드만 함께 제거한다.
+    restarted = AnalyticsStore(tmp_path)
+    assert restarted.query_error_logs(hours=336, now=expiry)["items"] == [masked]
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            "SELECT item_clipboard, detail_json FROM error_logs"
+        ).fetchall() == [(None, '{"unresolvedCount":1}')]
+
+
+def test_idle_server_expires_item_clipboards_without_requests(tmp_path: Path) -> None:
+    store = AnalyticsStore(tmp_path)
+    stamp = time.time() - 7 * 86400 - 1
+    store.record_error_log(
+        level="warn",
+        category="item_error",
+        code="item_normalization_blocked",
+        message="아이템 해석 실패",
+        item_clipboard=_ITEM_CLIPBOARD,
+        detail={"unresolvedLines": [_UNRESOLVED_MOD], "unresolvedCount": 1},
+        now=stamp,
+    )
+    assert store.expire_item_clipboards(now=stamp + 7 * 86400 - 1) == 1.0
+    with TestClient(create_app(session_store_dir=tmp_path), base_url=ORIGIN):
+        pass
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute(
+            "SELECT item_clipboard, detail_json FROM error_logs"
+        ).fetchall() == [(None, '{"unresolvedCount":1}')]
+
+
+def test_error_log_clipboard_expires_during_regular_analytics_writes(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+    stamp = 1_780_000_000.0
+    for offset, category, code in (
+        (0, "server_error", "engine_internal_error"),
+        (1, "client_error", "equip_failed"),
+    ):
+        store.record_error_log(
+            level="error",
+            category=category,
+            code=code,
+            message="아이템 처리 실패",
+            item_clipboard=_ITEM_CLIPBOARD,
+            now=stamp + offset,
+        )
+    expiry = stamp + 7 * 86400
+    store.record(peer="", mobile=False, status=500, now=expiry - 1)
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        sql = "SELECT item_clipboard FROM error_logs ORDER BY id"
+        assert db.execute(sql).fetchall() == [(_ITEM_CLIPBOARD,), (_ITEM_CLIPBOARD,)]
+        store.record(peer="", mobile=False, status=500, now=expiry)
+        assert db.execute(sql).fetchall() == [(None,), (_ITEM_CLIPBOARD,)]
 
 
 def test_sanitize_helpers_mask_ids_and_drop_secrets() -> None:
@@ -853,7 +1114,7 @@ def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_50
     - 이동 기간(hours=1) 첫 부분 시간 버킷 포함(요약=1, 그래프 합계=1)
     - snapshot_forensics 중간 preset 전환 미오합산 및 이력 xml:null 방어
     - audit_session_rows_for_anomalies 잘린 gzip(EOFError)·누락 캐시·손상 구분
-    - 위임 오버레이(/api/overlay/compare-slots) 비저장 계약: 클립보드 원문 DB 저장 금지
+    - 위임 오버레이는 공식 아이템의 정제된 원문만 남기고 세션과 민감한 줄은 제외
     - 워커 혼잡 503(tree-layout)이 server_error가 아닌 capacity_busy/server_busy로 기록
     """
     from pob_ai.engine import EngineStartupError
@@ -925,7 +1186,7 @@ def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_50
     assert audit["missingStateCount"] == 1
     assert audit["corruptStateCount"] == 2
 
-    # 4) 위임 오버레이 비저장 계약 + tree-layout 워커 혼잡 503 capacity_busy 분류
+    # 4) 위임 오버레이 오류의 정제 및 세션 분리 + tree-layout 워커 혼잡 503 분류
     identities = {
         "code-admin": GoogleIdentity(
             sub="google-admin",
@@ -957,8 +1218,8 @@ def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_50
 
         secret_marker = "SECRET_OVERLAY_CLIPBOARD_MARKER_999"
         bad_raw = (
-            "아이템 종류: 반지\n아이템 희귀도: 희귀\n비밀 반지\n루비 반지\n"
-            f"--------\n아이템 레벨: 75\n--------\n{secret_marker}"
+            _ITEM_CLIPBOARD
+            + f"\nUnique ID: {secret_marker}\n--------\n메모: {secret_marker}"
         )
         ov_res = client.post(
             "/api/overlay/compare-slots",
@@ -967,7 +1228,7 @@ def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_50
         )
         assert ov_res.status_code == 400
 
-        # DB error_logs 원시 행을 직접 조회해 비밀 마커·unresolvedLines·session_id가 전혀 저장되지 않았는지 확인
+        # 정제 원문은 전용 열에만 저장한다. 식별자와 메모는 미해석 줄에서도 제거한다.
         db_path = tmp_path / "privacy_app" / "sessions" / "analytics.sqlite3"
         with closing(sqlite3.connect(db_path)) as db:
             db.row_factory = sqlite3.Row
@@ -981,10 +1242,11 @@ def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_50
         row = rows[0]
         assert row["code"] == "item_normalization_blocked"
         assert row["session_id"] is None
-        assert secret_marker not in (row["message"] or "")
-        assert secret_marker not in (row["detail_json"] or "")
+        assert row["item_clipboard"] == _ITEM_CLIPBOARD
+        assert secret_marker not in str(row)
+        assert "폭풍의 고리" not in row["detail_json"]
         detail = json.loads(row["detail_json"] or "{}")
-        assert "unresolvedLines" not in detail
+        assert detail["unresolvedLines"] == [_UNRESOLVED_MOD]
         assert detail.get("unresolvedCount", 0) >= 1
 
         # tree-layout에서 워커 혼잡(EngineStartupError) 시 503이 capacity_busy/server_busy로 기록되는지 검증
@@ -1105,6 +1367,9 @@ def test_blocked_item_pastes_return_reasons_without_logging_clipboard(
             assert normalization["unresolvedLines"] == payload["raw"].splitlines()
 
     with closing(sqlite3.connect(sessions / "analytics.sqlite3")) as db:
+        assert not db.execute(
+            "SELECT 1 FROM error_logs WHERE item_clipboard IS NOT NULL"
+        ).fetchall()
         rows = db.execute(
             "SELECT feature, message, detail_json FROM error_logs "
             "WHERE code = 'item_normalization_blocked' ORDER BY id"
@@ -1136,6 +1401,74 @@ def test_blocked_item_pastes_return_reasons_without_logging_clipboard(
             stat,
         ):
             assert marker not in message and marker not in str(detail)
+
+
+def test_failed_official_item_requests_log_only_the_original_sanitized_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(
+        session_store_dir=tmp_path,
+        engine_factory=lambda game: Engine(game=game, workers=1),
+    )
+    valid = _ITEM_CLIPBOARD.replace(_UNRESOLVED_MOD, "생명력 최대치 +31")
+    missing = (
+        "Item Class: Helmets\nRarity: Normal\nUnknown Helmet\n--------\nItem Level: 43"
+    )
+    unique = "Item Class: Rings\nRarity: Unique\nDeath Rush\nEmerald Ring\n--------\nItem Level: 71"
+    private = "\n--------\nNote: private-note"
+    with TestClient(app, base_url=ORIGIN) as client:
+        created = client.post(
+            "/api/sessions/new", json={"game": "poe2"}
+        ).raise_for_status()
+        items = "/api/sessions/" + created.json()["sessionId"] + "/items/"
+        for action, payload in (
+            ("equip", {"slot": "Ring 1", "raw": _ITEM_CLIPBOARD + private}),
+            ("compare", {"itemText": _ITEM_CLIPBOARD + private}),
+            ("compare-slots", {"raw": missing + private}),
+        ):
+            assert client.post(items + action, json=payload).status_code == 400
+        craft = client.post(
+            "/api/craft/import",
+            json={"game": "poe2", "text": unique + "\nUnique ID: private-id" + private},
+        )
+        assert (
+            craft.status_code == 422
+            and craft.json()["code"] == "unsupported_craft_item"
+        )
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise EngineCommandError("engine_error", "private-engine-message")
+
+        monkeypatch.setattr(WebSessionManager, "edit", fail)
+        monkeypatch.setattr(WebSessionManager, "compare_item", fail)
+        for action, payload in (
+            ("equip", {"slot": "Ring 1", "raw": valid}),
+            ("compare", {"itemText": valid}),
+        ):
+            response = client.post(items + action, json=payload)
+            assert response.status_code == 500
+            assert response.json()["code"] == "engine_internal_error"
+            assert (
+                "private" not in response.text and "itemClipboard" not in response.text
+            )
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT feature, code, item_clipboard, game, detail_json, message FROM error_logs ORDER BY id"
+        ).fetchall()
+    assert [r[:3] for r in rows] == [
+        ("item_equip", "item_normalization_blocked", _ITEM_CLIPBOARD),
+        ("item_compare", "item_normalization_blocked", _ITEM_CLIPBOARD),
+        ("item_compare_slots", "invalid_item_base", missing),
+        ("craft_import", "unsupported_craft_item", unique),
+        ("item_equip", "engine_internal_error", valid),
+        ("item_compare", "engine_internal_error", valid),
+    ]
+    assert all(row[3] == "poe2" for row in rows)
+    assert all(
+        json.loads(row[4])["unresolvedLines"] == [_UNRESOLVED_MOD] for row in rows[:2]
+    )
+    assert all("traceId" in json.loads(row[4]) for row in rows[-2:])
+    assert "private" not in str(rows)
 
 
 def test_invalid_import_logs_keep_only_approved_provider(tmp_path: Path) -> None:
@@ -1269,9 +1602,10 @@ def test_item_base_rejection_and_tree_engine_failure_are_distinct(
 
     with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
         item, tree = db.execute(
-            "SELECT category, code, message, detail_json FROM error_logs ORDER BY id"
+            "SELECT category, code, message, detail_json, item_clipboard FROM error_logs ORDER BY id"
         ).fetchall()
     assert item[:2] == ("item_error", "invalid_item_base")
+    assert item[4] is None and tree[4] is None
     assert "No Such Helmet" not in str(item)
     assert tree[:2] == ("server_error", "engine_internal_error")
     assert json.loads(tree[3])["traceId"] == failed.json()["traceId"]

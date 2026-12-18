@@ -2,7 +2,7 @@
 // 인게임 PoE 툴팁 + 시세 및 거래소 검색 조건 패널 (Three.js·패시브트리 등 무거운 모듈 의존 없음).
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, Loader2, RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronUp, Hammer, Loader2, RefreshCw } from "lucide-react";
 import divineOrbIcon from "../assets/currency/divine.webp";
 import chaosOrbIcon from "../assets/currency/chaos.webp";
 import exaltedOrbIcon from "../assets/currency/exalted.webp";
@@ -146,6 +146,10 @@ export interface ItemDecisionCardProps {
   onCompareCraftCandidate?: (
     request: CraftUpsideCompareRequest<LiveTradeFilterPayload>,
   ) => Promise<CraftUpsideCompareOutcome>;
+  /** 데스크톱 오버레이 또는 웹 모달에서 현재 아이템을 크래프팅 매니저(/craft)로 바로 연동할 때 전달 */
+  onOpenCraftManager?: () => void;
+  /** 크래프팅 매니저 연동 요청 진행 중 여부 */
+  craftManagerBusy?: boolean;
 }
 
 type CurrencyUnit = "divine" | "exalted" | "chaos";
@@ -699,6 +703,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   onLiveTradeSearch,
   onLoadCraftCandidates,
   onCompareCraftCandidate,
+  onOpenCraftManager,
+  craftManagerBusy = false,
 }) => {
   const isKo = lang === "ko";
   const t = (ko: string, en: string) => (isKo ? ko : en);
@@ -4024,6 +4030,25 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                   ? t(`공식 거래소 열기 (${resolvedLeague}) ↗`, `Open Trade (${resolvedLeague}) ↗`)
                   : t("공식 거래소 열기 ↗", "Open Official Trade ↗")}
             </a>
+            {onOpenCraftManager && (
+              <button
+                type="button"
+                className="ov-btn ov-btn-craft"
+                disabled={craftManagerBusy}
+                onClick={onOpenCraftManager}
+              >
+                {craftManagerBusy ? (
+                  <Loader2 size={13} className="ov-spin" />
+                ) : (
+                  <Hammer size={13} />
+                )}
+                <span>
+                  {craftManagerBusy
+                    ? t("크래프팅 매니저 여는 중…", "Opening Crafting Manager…")
+                    : t("크래프팅 매니저에서 제작", "Simulate in Crafting Manager")}
+                </span>
+              </button>
+            )}
             <div className="ov-copy-actions">
               <button type="button" className="ov-btn" onClick={handleCopyName}>
                 {copiedKind === "name"

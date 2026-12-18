@@ -14,9 +14,12 @@ import sqlite3
 from threading import Lock
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 import zlib
+
+from . import item_clipboard_normalizer
 
 
 ERROR_LEVELS = ("error", "warn")
@@ -32,8 +35,25 @@ ALLOWED_WINDOWS_HOURS = (1, 6, 24, 72, 168, 336)
 CLIENT_KINDS = ("web", "mobile", "desktop_app", "desktop_overlay")
 CLIENT_FILTERS = ("all", "desktop", "web", "mobile")
 _HOUR = 3600
+ITEM_CLIPBOARD_RETENTION_SECONDS = 7 * 24 * _HOUR
 _MAX_ERROR_LOG_ROWS = 10_000
 _MAX_DETAIL_BYTES = 4096
+_MAX_ITEM_CLIPBOARD_BYTES = 4096
+_MAX_ITEM_CLIPBOARD_LINES = 80
+_ITEM_METADATA = re.compile(
+    r"^(?:Unique\s*ID|고유\s*ID|Note|메모|メモ|備註|Заметка)\s*[:：]", re.I
+)
+_NON_ITEM_CONTENT = re.compile(
+    r"^(?:(?:Authorization|Cookie|Set-Cookie|Password|Token|Secret|Email)\s*[:=]|"
+    r"Bearer\s+|-----BEGIN |<\?xml|<PathOfBuilding)|https?://|@",
+    re.I,
+)
+_NO_CLIPBOARD_REASONS = {
+    "header_missing",
+    "partial_item_copy",
+    "single_mod_line",
+    "unsupported_language",
+}
 _MAX_MESSAGE_LEN = 300
 _MAX_PATH_LEN = 180
 _MAX_CODE_LEN = 80
@@ -175,6 +195,9 @@ _SENSITIVE_DETAIL_KEYS = frozenset(
         "password",
         "secret",
         "raw",
+        "clipboard",
+        "itemclipboard",
+        "unresolvedlines",
         "xml",
         "code",
         "ownerhash",
@@ -313,6 +336,87 @@ def sanitize_app_version(app_version: str | None) -> str | None:
     return cleaned if _APP_VERSION_RE.fullmatch(cleaned) else None
 
 
+def _item_lines(text: str) -> Iterable[str]:
+    # Match the parser's line boundaries before stripping controls inside labels.
+    for raw in text.splitlines():
+        line = "".join(
+            c for c in raw if unicodedata.category(c) not in {"Cc", "Cf", "Cs"}
+        ).strip()
+        if line and not _ITEM_METADATA.match(line):
+            yield line
+
+
+def sanitize_item_clipboard_for_log(raw: str | None) -> str | None:
+    """Admit only a complete game copy. Never salvage a fragment or another payload."""
+    if not isinstance(
+        raw, str
+    ) or not item_clipboard_normalizer.is_official_item_clipboard(raw):
+        return None
+    lines = []
+    for line in _item_lines(raw):
+        if _NON_ITEM_CONTENT.search(line):
+            return None
+        lines.append(line)
+        if len(lines) == _MAX_ITEM_CLIPBOARD_LINES:
+            break
+    # A final note can occupy an entire section. Clip at a UTF-8 character boundary.
+    encoded = "\n".join(lines).encode("utf-8")
+    clipped = encoded[:_MAX_ITEM_CLIPBOARD_BYTES].decode("utf-8", "ignore").rstrip()
+    while clipped.endswith("\n--------"):
+        clipped = clipped.removesuffix("\n--------")
+    if raw != clipped and not item_clipboard_normalizer.is_official_item_clipboard(
+        clipped
+    ):
+        return None
+    return clipped
+
+
+def _unresolved_item_lines(value: Any, clipboard: str) -> list[str]:
+    """Only lines from the admitted excerpt can appear in the seven-day detail field."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    allowed = {_collapse_text(line, max_len=240) for line in clipboard.splitlines()}
+    result = []
+    for entry in value:
+        if not isinstance(entry, str):
+            continue
+        for line in _item_lines(entry):
+            short = _collapse_text(line, max_len=240)
+            if short in allowed and short != "--------":
+                result.append(short)
+                if len(result) == 12:
+                    return result
+    return result
+
+
+def _excluded_item_copy(diagnostics: Mapping[str, Any] | None) -> bool:
+    if not diagnostics:
+        return False
+    for key in ("blockCategory", "reasonCode", "reason"):
+        reason = diagnostics.get(key)
+        if isinstance(reason, str) and reason in _NO_CLIPBOARD_REASONS:
+            return True
+    return False
+
+
+def attach_item_clipboard(
+    meta: dict[str, Any],
+    raw: str | None,
+    normalization: Mapping[str, Any] | None = None,
+    *,
+    unresolved_lines: list[str] | None = None,
+) -> None:
+    """Gate the original copy and the rejected lines together before request logging."""
+    if _excluded_item_copy(normalization):
+        return
+    if normalization and unresolved_lines is None:
+        unresolved_lines = normalization.get("unresolvedLines")
+    if clipboard := sanitize_item_clipboard_for_log(raw):
+        meta["item_clipboard"] = clipboard
+        if lines := _unresolved_item_lines(unresolved_lines, clipboard):
+            meta["detail"] = {**(meta.get("detail") or {}), "unresolvedLines": lines}
+
+
 def _sanitize_detail_value(value: Any, *, depth: int = 0) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
@@ -321,7 +425,8 @@ def _sanitize_detail_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, str):
         return _collapse_text(value, max_len=240)
     if depth >= 3:
-        return _collapse_text(str(value), max_len=120)
+        # Stringifying nested containers would bypass sensitive-key filtering.
+        return None
     if isinstance(value, (list, tuple)):
         return [
             _sanitize_detail_value(item, depth=depth + 1)
@@ -343,16 +448,35 @@ def _sanitize_detail_value(value: Any, *, depth: int = 0) -> Any:
     return _collapse_text(str(value), max_len=240)
 
 
-def sanitize_detail(detail: Mapping[str, Any] | None) -> str | None:
+def sanitize_detail(
+    detail: Mapping[str, Any] | None, *, item_clipboard: str | None = None
+) -> str | None:
     """상세 JSON에서 민감 키를 제외하고 4KB 상한 내 직렬화 문자열을 반환한다."""
     if not isinstance(detail, Mapping) or not detail:
         return None
     cleaned = _sanitize_detail_value(detail)
-    if not isinstance(cleaned, dict) or not cleaned:
+    if not isinstance(cleaned, dict):
+        return None
+    lines = (
+        _unresolved_item_lines(detail.get("unresolvedLines"), item_clipboard)
+        if item_clipboard
+        else []
+    )
+    if lines:
+        cleaned["unresolvedLines"] = lines
+    if not cleaned:
         return None
     encoded = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
     if len(encoded.encode("utf-8")) <= _MAX_DETAIL_BYTES:
         return encoded
+    # 긴 미해석 줄이 있어도 기존 진단 필드는 유지한다.
+    if lines:
+        while len(lines) > 1:
+            lines.pop()
+            encoded = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded.encode("utf-8")) <= _MAX_DETAIL_BYTES:
+                return encoded
+        del cleaned["unresolvedLines"]
     # 4KB를 초과하면 뒤쪽 키부터 줄여 안전하게 상한을 맞춘다.
     trimmed: dict[str, Any] = {}
     for key, val in cleaned.items():
@@ -388,10 +512,11 @@ def initialize_error_logs_schema(db: sqlite3.Connection) -> None:
                app_version TEXT,
                session_id TEXT,
                message TEXT NOT NULL,
-               detail_json TEXT
+               detail_json TEXT,
+               item_clipboard TEXT
            )"""
     )
-    # 기존 운영 analytics.sqlite3의 error_logs 테이블에도 클라이언트 분류 열을 멱등하게 추가한다.
+    # 기존 운영 analytics.sqlite3의 error_logs 테이블에도 새 열을 멱등하게 추가한다.
     existing_columns = {
         row[1] for row in db.execute("PRAGMA table_info(error_logs)")
     }
@@ -399,6 +524,8 @@ def initialize_error_logs_schema(db: sqlite3.Connection) -> None:
         db.execute("ALTER TABLE error_logs ADD COLUMN client_kind TEXT")
     if "app_version" not in existing_columns:
         db.execute("ALTER TABLE error_logs ADD COLUMN app_version TEXT")
+    if "item_clipboard" not in existing_columns:
+        db.execute("ALTER TABLE error_logs ADD COLUMN item_clipboard TEXT")
     db.execute(
         "CREATE INDEX IF NOT EXISTS error_logs_occurred ON error_logs(occurred_at DESC)"
     )
@@ -411,10 +538,26 @@ def initialize_error_logs_schema(db: sqlite3.Connection) -> None:
     db.execute(
         "CREATE INDEX IF NOT EXISTS error_logs_client_occurred ON error_logs(client_kind, occurred_at DESC)"
     )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS error_logs_clipboard_expiry
+           ON error_logs(occurred_at) WHERE item_clipboard IS NOT NULL"""
+    )
 
 
-def prune_error_logs(db: sqlite3.Connection, cutoff: float) -> None:
-    """보관 기간을 초과하거나 최대 행 상한을 넘긴 에러 로그를 정리한다."""
+def prune_error_logs(
+    db: sqlite3.Connection, cutoff: float | None, *, clipboard_cutoff: float
+) -> None:
+    """클립보드와 미해석 줄은 함께 만료시키고, 일일 정리 때만 로그 행을 삭제한다."""
+    db.execute("PRAGMA secure_delete=ON")
+    db.execute(
+        """UPDATE error_logs
+           SET item_clipboard = NULL,
+               detail_json = json_remove(detail_json, '$.unresolvedLines')
+           WHERE item_clipboard IS NOT NULL AND occurred_at <= ?""",
+        (clipboard_cutoff,),
+    )
+    if cutoff is None:
+        return
     db.execute("DELETE FROM error_logs WHERE occurred_at < ?", (cutoff,))
     db.execute(
         """DELETE FROM error_logs
@@ -445,6 +588,7 @@ def insert_error_log(
     session_id: str | None = None,
     message: str | None = None,
     detail: Mapping[str, Any] | None = None,
+    item_clipboard: str | None = None,
 ) -> None:
     """정제된 실시간 에러·이상 로그 1건을 기록하고 최대 행 수를 유지한다."""
     if level not in ERROR_LEVELS:
@@ -474,12 +618,25 @@ def insert_error_log(
         if cleaned_client_kind in ("desktop_app", "desktop_overlay")
         else None
     )
+    cleaned_clipboard = None
+    if (
+        item_clipboard is not None
+        and not _excluded_item_copy(detail)
+        and (
+            category == "item_error"
+            or (category == "server_error" and code == "engine_internal_error")
+            or (category == "client_error" and code == "equip_failed")
+        )
+    ):
+        cleaned_clipboard = sanitize_item_clipboard_for_log(item_clipboard)
+    # 최대 행 수를 넘겨 지우는 행에도 클립보드가 있을 수 있다.
+    db.execute("PRAGMA secure_delete=ON")
     db.execute(
         """INSERT INTO error_logs (
                occurred_at, level, category, code, status_code, method, path,
                game, feature, country, mobile, client_kind, app_version,
-               session_id, message, detail_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               session_id, message, detail_json, item_clipboard
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             stamp,
             level,
@@ -496,7 +653,8 @@ def insert_error_log(
             cleaned_app_version,
             sanitize_session_id(session_id),
             sanitize_message(message),
-            sanitize_detail(detail),
+            sanitize_detail(detail, item_clipboard=cleaned_clipboard),
+            cleaned_clipboard,
         ),
     )
     db.execute(
@@ -654,6 +812,12 @@ def query_error_logs(
     # 목록 조회는 카테고리·심각도·검색어 필터까지 적용한다.
     list_where = list(base_where)
     list_params = dict(base_params)
+    # 정리 작업 전이라도 만료된 미해석 줄이 검색 결과 건수나 본문에 드러나지 않게 한다.
+    list_params["clipboard_cutoff"] = now - ITEM_CLIPBOARD_RETENTION_SECONDS
+    visible_detail = """CASE
+        WHEN occurred_at > :clipboard_cutoff THEN detail_json
+        WHEN json_valid(detail_json) THEN json_remove(detail_json, '$.unresolvedLines')
+    END"""
     if category != "all":
         list_where.append("category = :category")
         list_params["category"] = category
@@ -669,7 +833,7 @@ def query_error_logs(
             "LOWER(message) LIKE :q ESCAPE '\\' OR "
             "LOWER(COALESCE(path, '')) LIKE :q ESCAPE '\\' OR "
             "LOWER(COALESCE(session_id, '')) LIKE :q ESCAPE '\\' OR "
-            "LOWER(COALESCE(detail_json, '')) LIKE :q ESCAPE '\\'"
+            f"LOWER(COALESCE({visible_detail}, '')) LIKE :q ESCAPE '\\'"
             ")"
         )
     list_sql = " AND ".join(list_where)
@@ -682,7 +846,8 @@ def query_error_logs(
     rows = db.execute(
         f"""SELECT id, occurred_at, level, category, code, status_code, method, path,
                    game, feature, country, mobile, client_kind, app_version,
-                   session_id, message, detail_json
+                   session_id, message, {visible_detail} AS detail_json,
+                   CASE WHEN occurred_at > :clipboard_cutoff THEN item_clipboard END AS item_clipboard
             FROM error_logs
             WHERE {list_sql}
             ORDER BY occurred_at DESC, id DESC
@@ -720,6 +885,7 @@ def query_error_logs(
                 "sessionId": row["session_id"],
                 "message": row["message"],
                 "detail": detail_obj,
+                "itemClipboard": row["item_clipboard"],
             }
         )
 

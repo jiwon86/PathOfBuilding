@@ -12,6 +12,7 @@ pub(super) enum HotkeyAction {
     Price,
     Toggle,
     PassiveHud,
+    Craft,
 }
 
 #[derive(Clone, Default)]
@@ -20,6 +21,7 @@ pub(super) struct DesktopState {
     pub hotkey_conflict: Option<String>,
     pub toggle_app_hotkey_conflict: Option<String>,
     pub passive_hud_hotkey_conflict: Option<String>,
+    pub craft_hotkey_conflict: Option<String>,
     pub load_error: Option<String>,
     recording: bool,
 }
@@ -39,6 +41,10 @@ impl DesktopState {
             && matches_key(&self.config.passive_hud_hotkey, shortcut)
         {
             Some(HotkeyAction::PassiveHud)
+        } else if self.craft_hotkey_conflict.is_none()
+            && matches_key(&self.config.craft_hotkey, shortcut)
+        {
+            Some(HotkeyAction::Craft)
         } else {
             None
         }
@@ -57,10 +63,12 @@ fn replacement(
     let price = &config.hotkey;
     let toggle = &config.toggle_app_hotkey;
     let tree = &config.passive_hud_hotkey;
+    let craft = &config.craft_hotkey;
     let (old, others) = match action {
-        HotkeyAction::Price => (price, [toggle, tree]),
-        HotkeyAction::Toggle => (toggle, [price, tree]),
-        HotkeyAction::PassiveHud => (tree, [price, toggle]),
+        HotkeyAction::Price => (price, [toggle, tree, craft]),
+        HotkeyAction::Toggle => (toggle, [price, tree, craft]),
+        HotkeyAction::PassiveHud => (tree, [price, toggle, craft]),
+        HotkeyAction::Craft => (craft, [price, toggle, tree]),
     };
     let (new, normalized) = parse_hotkey_string(raw)?;
     if others.into_iter().any(|other| matches_key(other, &new)) {
@@ -99,10 +107,12 @@ pub(super) fn restore(app: &AppHandle, state: &AppState) {
     let price = bind(&config.hotkey);
     let toggle = bind(&config.toggle_app_hotkey);
     let tree = bind(&config.passive_hud_hotkey);
+    let craft = bind(&config.craft_hotkey);
     let mut desktop = state.desktop();
     desktop.hotkey_conflict = price;
     desktop.toggle_app_hotkey_conflict = toggle;
     desktop.passive_hud_hotkey_conflict = tree;
+    desktop.craft_hotkey_conflict = craft;
     desktop.recording = false;
 }
 
@@ -127,6 +137,7 @@ pub(super) async fn recording(
         &config.hotkey,
         &config.toggle_app_hotkey,
         &config.passive_hud_hotkey,
+        &config.craft_hotkey,
     ] {
         if let Err(err) = parse_hotkey_string(text).and_then(|(key, _)| release(app, key)) {
             restore(app, state);
@@ -157,6 +168,7 @@ fn apply_change(
         HotkeyAction::Price => next.hotkey = text,
         HotkeyAction::Toggle => next.toggle_app_hotkey = text,
         HotkeyAction::PassiveHud => next.passive_hud_hotkey = text,
+        HotkeyAction::Craft => next.craft_hotkey = text,
     }
     if let Err(err) = state.settings_store.save(&next) {
         drop(desktop);
@@ -197,6 +209,7 @@ mod tests {
             (HotkeyAction::Price, "Control+KeyD"),
             (HotkeyAction::Toggle, "Shift+Ctrl+KeyP"),
             (HotkeyAction::PassiveHud, "Shift+Ctrl+KeyT"),
+            (HotkeyAction::Craft, "Alt+Control+KeyD"),
         ];
         for (target, _) in bindings {
             for (owner, alias) in bindings {
@@ -206,6 +219,9 @@ mod tests {
         let (_, _, normalized) =
             replacement(&settings, HotkeyAction::PassiveHud, "alt+KeyJ").unwrap();
         assert_eq!(normalized, "Alt+J");
+        let (_, _, craft_norm) =
+            replacement(&settings, HotkeyAction::Craft, "shift + control + KeyE").unwrap();
+        assert_eq!(craft_norm, "Ctrl+Shift+E");
     }
 
     #[test]
@@ -214,20 +230,28 @@ mod tests {
         let price = parse_hotkey_string("Ctrl+D").unwrap().0;
         let toggle = parse_hotkey_string("Ctrl+Shift+P").unwrap().0;
         let tree = parse_hotkey_string("Ctrl+Shift+T").unwrap().0;
+        let craft = parse_hotkey_string("Ctrl+Alt+D").unwrap().0;
         assert_eq!(state.action(&price), Some(HotkeyAction::Price));
         assert_eq!(state.action(&toggle), Some(HotkeyAction::Toggle));
         assert_eq!(state.action(&tree), Some(HotkeyAction::PassiveHud));
+        assert_eq!(state.action(&craft), Some(HotkeyAction::Craft));
         state.recording = true;
         assert_eq!(state.action(&price), None);
         assert_eq!(state.action(&toggle), None);
         assert_eq!(state.action(&tree), None);
+        assert_eq!(state.action(&craft), None);
         state.recording = false;
         state.hotkey_conflict = Some("busy".into());
         assert_eq!(state.action(&price), None);
         assert_eq!(state.action(&toggle), Some(HotkeyAction::Toggle));
         assert_eq!(state.action(&tree), Some(HotkeyAction::PassiveHud));
+        assert_eq!(state.action(&craft), Some(HotkeyAction::Craft));
         state.passive_hud_hotkey_conflict = Some("busy".into());
         assert_eq!(state.action(&tree), None);
+        assert_eq!(state.action(&toggle), Some(HotkeyAction::Toggle));
+        assert_eq!(state.action(&craft), Some(HotkeyAction::Craft));
+        state.craft_hotkey_conflict = Some("busy".into());
+        assert_eq!(state.action(&craft), None);
         assert_eq!(state.action(&toggle), Some(HotkeyAction::Toggle));
     }
 }

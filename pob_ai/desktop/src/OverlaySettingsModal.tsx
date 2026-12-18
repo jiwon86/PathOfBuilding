@@ -1,4 +1,4 @@
-// 데스크톱 앱 전용 설정 팝업 — 3종 전역 단축키(시세 확인 · POB AGENT 창 · 패시브 가이드 HUD), 동작 옵션, 자동 업데이트, 진단 로그 관리.
+// 데스크톱 앱 전용 설정 팝업 — 4종 전역 단축키(시세 확인 · 크래프팅 바로 열기 · POB AGENT 창 · 패시브 가이드 HUD), 동작 옵션, 자동 업데이트, 진단 로그 관리.
 
 import React, { useEffect, useState } from "react";
 import {
@@ -18,6 +18,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  CRAFT_HOTKEY_PRESETS,
+  DEFAULT_CRAFT_HOTKEY,
   DEFAULT_PASSIVE_HUD_HOTKEY,
   DEFAULT_PRICE_HOTKEY,
   DEFAULT_TOGGLE_APP_HOTKEY,
@@ -50,9 +52,11 @@ export interface OverlaySettingsModalProps {
   priceHotkey: string;
   toggleAppHotkey: string;
   passiveHudHotkey?: string;
+  craftHotkey?: string;
   priceHotkeyConflict?: string | null;
   toggleAppHotkeyConflict?: string | null;
   passiveHudHotkeyConflict?: string | null;
+  craftHotkeyConflict?: string | null;
   isElevated: boolean;
   needsAdminForGame: boolean;
   restartingAdmin: boolean;
@@ -64,6 +68,7 @@ export interface OverlaySettingsModalProps {
   onSavePriceHotkey: (hotkey: string) => Promise<void>;
   onSaveToggleAppHotkey: (hotkey: string) => Promise<void>;
   onSavePassiveHudHotkey?: (hotkey: string) => Promise<void>;
+  onSaveCraftHotkey?: (hotkey: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<OverlayAppSettings>) => Promise<void>;
   onOpenMainApp: () => Promise<void>;
   onRestartAsAdmin: () => Promise<void>;
@@ -81,9 +86,11 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
   priceHotkey,
   toggleAppHotkey,
   passiveHudHotkey = DEFAULT_PASSIVE_HUD_HOTKEY,
+  craftHotkey = DEFAULT_CRAFT_HOTKEY,
   priceHotkeyConflict,
   toggleAppHotkeyConflict,
   passiveHudHotkeyConflict,
+  craftHotkeyConflict,
   isElevated,
   needsAdminForGame,
   restartingAdmin,
@@ -95,6 +102,7 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
   onSavePriceHotkey,
   onSaveToggleAppHotkey,
   onSavePassiveHudHotkey,
+  onSaveCraftHotkey,
   onUpdateSettings,
   onOpenMainApp,
   onRestartAsAdmin,
@@ -153,10 +161,12 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
   const applyHotkey = async (target: HotkeyTarget, combo: string) => {
     const others =
       target === "price"
-        ? [toggleAppHotkey, passiveHudHotkey]
+        ? [toggleAppHotkey, passiveHudHotkey, craftHotkey]
         : target === "toggleApp"
-          ? [priceHotkey, passiveHudHotkey]
-          : [priceHotkey, toggleAppHotkey];
+          ? [priceHotkey, passiveHudHotkey, craftHotkey]
+          : target === "passiveHud"
+            ? [priceHotkey, toggleAppHotkey, craftHotkey]
+            : [priceHotkey, toggleAppHotkey, passiveHudHotkey];
     const validationErr = validateOverlayHotkey(combo, others, lang);
     if (validationErr) {
       setHotkeyError(validationErr);
@@ -169,8 +179,10 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
         await onSavePriceHotkey(combo);
       } else if (target === "toggleApp") {
         await onSaveToggleAppHotkey(combo);
-      } else if (onSavePassiveHudHotkey) {
+      } else if (target === "passiveHud" && onSavePassiveHudHotkey) {
         await onSavePassiveHudHotkey(combo);
+      } else if (target === "craft" && onSaveCraftHotkey) {
+        await onSaveCraftHotkey(combo);
       }
       setRecordingTarget(null);
     } catch (err) {
@@ -212,7 +224,17 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, recordingTarget, savingTarget, priceHotkey, toggleAppHotkey, passiveHudHotkey, lang, onClose]);
+  }, [
+    open,
+    recordingTarget,
+    savingTarget,
+    priceHotkey,
+    toggleAppHotkey,
+    passiveHudHotkey,
+    craftHotkey,
+    lang,
+    onClose,
+  ]);
 
   const handleToggleSetting = async (
     key: keyof OverlayAppSettings,
@@ -247,6 +269,7 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
   const priceHint = describePoeConflictHint(priceHotkey, lang);
   const toggleHint = describePoeConflictHint(toggleAppHotkey, lang);
   const passiveHudHint = describePoeConflictHint(passiveHudHotkey, lang);
+  const craftHint = describePoeConflictHint(craftHotkey, lang);
 
   return (
     <div
@@ -371,7 +394,7 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
                     {t("추천 키:", "Presets:", "候補キー:")}
                   </span>
                   {PRICE_HOTKEY_PRESETS.filter(
-                    (p) => p !== toggleAppHotkey && p !== passiveHudHotkey,
+                    (p) => p !== toggleAppHotkey && p !== passiveHudHotkey && p !== craftHotkey,
                   ).map((preset) => (
                     <button
                       key={preset}
@@ -460,7 +483,7 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
                     {t("추천 키:", "Presets:", "候補キー:")}
                   </span>
                   {TOGGLE_APP_HOTKEY_PRESETS.filter(
-                    (p) => p !== priceHotkey && p !== passiveHudHotkey,
+                    (p) => p !== priceHotkey && p !== passiveHudHotkey && p !== craftHotkey,
                   ).map((preset) => (
                     <button
                       key={preset}
@@ -550,7 +573,7 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
                       {t("추천 키:", "Presets:", "候補キー:")}
                     </span>
                     {PASSIVE_HUD_HOTKEY_PRESETS.filter(
-                      (p) => p !== priceHotkey && p !== toggleAppHotkey,
+                      (p) => p !== priceHotkey && p !== toggleAppHotkey && p !== craftHotkey,
                     ).map((preset) => (
                       <button
                         key={preset}
@@ -558,6 +581,97 @@ export const OverlaySettingsModal: React.FC<OverlaySettingsModalProps> = ({
                         className={`hud-preset-chip ${passiveHudHotkey === preset ? "is-active" : ""}`}
                         disabled={savingTarget !== null}
                         onClick={() => void applyHotkey("passiveHud", preset)}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 인게임 크래프팅 바로 열기 단축키 */}
+            {onSaveCraftHotkey && (
+              <div
+                className={`hud-settings-hotkey-card ${
+                  recordingTarget === "craft" ? "is-recording" : ""
+                } ${craftHotkeyConflict ? "is-conflict" : ""}`}
+              >
+                <div className="hud-settings-hotkey-top">
+                  <div className="hud-settings-item-info">
+                    <strong>
+                      {t(
+                        "인게임 크래프팅 바로 열기",
+                        "Instant Craft Hotkey",
+                        "インゲームクラフト即時起動",
+                      )}
+                    </strong>
+                    <span>
+                      {t(
+                        "게임에서 PoE 2 장비에 마우스를 올린 채 누르면 자동 복사 후 크래프팅 매니저(/craft)로 바로 엽니다.",
+                        "Hover a PoE 2 item in game and press to auto-copy and open directly in Crafting Manager (/craft).",
+                        "ゲーム内でPoE 2装備にカーソルを合わせて押すと自動コピーし、クラフトマネージャー(/craft)を直接開きます。",
+                      )}
+                    </span>
+                  </div>
+                  <div className="hud-settings-hotkey-ctrl">
+                    <kbd className="hud-settings-kbd">
+                      {recordingTarget === "craft"
+                        ? t("키 조합 입력 중…", "Press keys…", "キー入力中…")
+                        : craftHotkey}
+                    </kbd>
+                    <button
+                      type="button"
+                      className={`hud-btn ${recordingTarget === "craft" ? "hud-btn-gold" : ""}`}
+                      disabled={savingTarget !== null}
+                      onClick={() => void startRecording("craft")}
+                    >
+                      {savingTarget === "craft" ? (
+                        <Loader2 size={11} className="spin" />
+                      ) : recordingTarget === "craft" ? (
+                        t("취소", "Cancel", "キャンセル")
+                      ) : (
+                        t("변경", "Change", "変更")
+                      )}
+                    </button>
+                    {craftHotkey !== DEFAULT_CRAFT_HOTKEY && (
+                      <button
+                        type="button"
+                        className="hud-btn hud-btn-icon"
+                        disabled={savingTarget !== null}
+                        onClick={() => void applyHotkey("craft", DEFAULT_CRAFT_HOTKEY)}
+                        title={t(
+                          `기본값(${DEFAULT_CRAFT_HOTKEY}) 복원`,
+                          `Reset to ${DEFAULT_CRAFT_HOTKEY}`,
+                          `既定値(${DEFAULT_CRAFT_HOTKEY})に戻す`,
+                        )}
+                      >
+                        <RotateCcw size={11} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {craftHotkeyConflict && (
+                  <div className="hud-settings-conflict">
+                    <AlertTriangle size={12} />
+                    <span>{craftHotkeyConflict}</span>
+                  </div>
+                )}
+                {craftHint && <div className="hud-settings-hint">{craftHint}</div>}
+                {(recordingTarget === "craft" || craftHotkeyConflict) && (
+                  <div className="hud-settings-presets">
+                    <span className="hud-settings-presets-lbl">
+                      {t("추천 키:", "Presets:", "候補キー:")}
+                    </span>
+                    {CRAFT_HOTKEY_PRESETS.filter(
+                      (p) => p !== priceHotkey && p !== toggleAppHotkey && p !== passiveHudHotkey,
+                    ).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className={`hud-preset-chip ${craftHotkey === preset ? "is-active" : ""}`}
+                        disabled={savingTarget !== null}
+                        onClick={() => void applyHotkey("craft", preset)}
                       >
                         {preset}
                       </button>

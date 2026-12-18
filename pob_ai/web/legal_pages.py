@@ -120,8 +120,9 @@ _PRIVACY_BODY = f"""
     <li><strong>빌드 저장 데이터</strong>: 사용자가 직접 작성하거나 가져온 Path of Building 빌드 데이터(XML 및 요약 수치).</li>
     <li><strong>필수 쿠키</strong>: 로그인 상태 유지(<code>pob_user_session</code>) 및 비로그인 세션 소유권 보호(<code>pob_session_owner</code>)를 위한 HttpOnly 보안 쿠키.</li>
     <li><strong>익명 이용 통계</strong>: 서비스 안정성 및 오류 분석을 위해 개인을 식별할 수 없는 일일 회전 해시 기반의 집계 통계만 기록합니다.</li>
+    <li><strong>아이템 파싱 오류 진단 원문</strong>: 공식 게임 아이템 헤더가 확인된 붙여넣기가 오류로 실패한 경우에만 <code>Unique ID</code>·거래 메모·식별 정보를 제거한 정제 원문을 오류 해결 목적으로 기록합니다(비-아이템 클립보드는 저장하지 않습니다).</li>
   </ul>
-  <p><em>English Summary:</em> When you optionally sign in with Google, POB AGENT requests only basic OpenID scopes (<code>openid</code>, <code>email</code>, <code>profile</code>) to receive your Google subject ID, email address, display name, and avatar URL. We do not access any other Google user data. We also store the PoB builds you create or save and use strictly necessary HttpOnly cookies for authentication and session ownership.</p>
+  <p><em>English Summary:</em> When you optionally sign in with Google, POB AGENT requests only basic OpenID scopes (<code>openid</code>, <code>email</code>, <code>profile</code>) to receive your Google subject ID, email address, display name, and avatar URL. We do not access any other Google user data. We also store the PoB builds you create or save, use strictly necessary HttpOnly cookies for authentication and session ownership, and retain sanitized official game-item text (stripped of Unique IDs and notes) for up to 7 days solely when an item paste fails to parse.</p>
 </section>
 
 <section>
@@ -140,9 +141,10 @@ _PRIVACY_BODY = f"""
   <ul>
     <li>로그인 세션 쿠키는 최대 30일간 유지되며, <strong>로그아웃</strong> 시 서버 세션이 즉시 삭제됩니다.</li>
     <li>계정에 저장된 빌드는 사용자가 <strong>내 빌드</strong> 메뉴에서 언제든지 직접 삭제할 수 있습니다.</li>
+    <li>아이템 파싱 오류 진단을 위해 기록된 정제 원문은 생성 후 <strong>7일이 지나면 자동으로 영구 파기</strong>됩니다.</li>
     <li>계정 및 연결된 모든 데이터의 완전 삭제를 원하시면 <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>으로 요청해 주시면 지체 없이 파기합니다.</li>
   </ul>
-  <p><em>English Summary:</em> Login sessions expire after 30 days or immediately upon sign-out. You may delete any saved build at any time from "My Builds", or request full account deletion by emailing <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>.</p>
+  <p><em>English Summary:</em> Login sessions expire after 30 days or immediately upon sign-out. Sanitized item failure snapshots are automatically purged after 7 days. You may delete any saved build at any time from "My Builds", or request full account deletion by emailing <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>.</p>
 </section>
 
 <section>

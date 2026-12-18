@@ -15,6 +15,8 @@
     "allow-overlay-hide-passive-hud",
     "allow-overlay-set-passive-hud-click-through",
     "allow-overlay-set-passive-hud-hotkey",
+    "allow-overlay-set-craft-hotkey",
+    "allow-overlay-open-craft-item",
     "allow-overlay-get-update-status",
     "allow-overlay-check-update",
     "allow-overlay-install-update",

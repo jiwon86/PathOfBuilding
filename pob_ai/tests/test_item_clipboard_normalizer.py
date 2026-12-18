@@ -11,7 +11,10 @@ from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.games import GameId
 from pob_ai.web.db_store import DbStore, DbUnavailableError
 from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR, BundleKind, I18nBundle
-from pob_ai.web.item_clipboard_normalizer import ItemClipboardNormalizer
+from pob_ai.web.item_clipboard_normalizer import (
+    ItemClipboardNormalizer,
+    is_official_item_clipboard,
+)
 
 _RARE = """아이템 종류: 반지
 희귀도: 희귀
@@ -39,6 +42,73 @@ _NEEDS_INDEX = pytest.mark.skipif(
 @pytest.fixture(scope="module")
 def normalizer() -> ItemClipboardNormalizer:
     return ItemClipboardNormalizer(I18nBundle(DEFAULT_BUNDLE_DIR))
+
+
+_OFFICIAL_RARE = _RARE.replace("희귀도:", "아이템 희귀도:")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _OFFICIAL_RARE,
+        _ADVANCED.replace("희귀도:", "아이템 희귀도:"),
+        "아이템 착용 불가. 아이템 효과 미적용\n--------\n" + _OFFICIAL_RARE,
+        "아이템 종류: 쇠뇌\n아이템 희귀도: 희귀\n아이템 착용 불가. 아이템 효과 미적용\n"
+        "--------\n적의 중심부\n거추장스러운 석궁\n--------\n물리 피해: 44-171 (augmented)",
+        "\r\nItem Class: Crossbows\r\n\r\nRarity: Rare\r\n"
+        "You cannot use this item. Its stats will be ignored.\r\n"
+        "--------\r\nFoe Core\r\nCumbrous Crossbow\r\n--------\r\nItem Level: 64",
+        "アイテムクラス: 指輪\nレアリティ: レア\n--------\n"
+        "このアイテムを使用できません。アイテムの効果は無視されます\n--------\n"
+        "破滅の輪\nルビーの指輪\n--------\n最大ライフ +37",
+        "アイテムクラス：鎧\nレアリティ：ノーマル\n上質な 衣\n装備条件：レベル 48",
+        "Item Class: Rings\nRarity: Unique\nRuby Ring\n--------\nUnidentified",
+        "Item Class: Rings\nRarity: Normal\nTwo-Stone Ring\nRequirements:\nLevel: 20",
+        "Item Class: Bows\nRarity: Normal\nCrude Bow\nRequires: Level 15, 25 Dex (unmet)",
+        "Item Class: Rings\nRarity: Magic\nSanguine Ruby Ring\nItem Level: 83",
+        "아이템 종류: 목걸이\n아이템 희귀도: 고유\n기적의 별\n담청색 목걸이\n요구 사항: 레벨 55",
+        "아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n얼음 폭발\n--------\n레벨: 20",
+        "Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 1/20",
+    ],
+)
+def test_official_item_clipboard_accepts_client_structure(raw: str) -> None:
+    assert is_official_item_clipboard(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "오늘 할 일\n--------\n일반 메모",
+        "생명력 최대치 +37",
+        "Rarity: Rare\nOld Band\nIron Ring\n--------\nItem Level: 80",
+        "Item Class: Rings\nRarity: Rare\nOld Band\n--------\nItem Level: 80",
+        "Item Class: Rings\nRarity: Normal\nIron Ring",
+        "Item Class: Rings\nRarity: Normal\nIron Ring\n--------",
+        "Item Class: Rings\nRarity: Normal\nIron Ring\nRequirements: call me later",
+        "Item Class: Rings\nRarity: Normal\nIron Ring\nRequires: Level 1 and more text",
+        "Item Class: Rings\nRarity: Normal\nIron Ring\nItem Level: 80 and more text",
+        "Item Class: Meeting Notes\nRarity: Normal\nToday\n--------\nReminder",
+        "アイテム種類: 指輪\nレアリティ: ノーマル\nルビーの指輪\n--------\nアイテムレベル: 80",
+        _RARE,
+        _OFFICIAL_RARE.replace("아이템 종류", "아이템 클래스"),
+        _OFFICIAL_RARE.replace("아이템 희귀도: 희귀", "Rarity: Rare"),
+        _OFFICIAL_RARE.replace("아이템 종류: 반지", "아이템 종류: Rings"),
+        _OFFICIAL_RARE.replace("희귀도: 희귀", "희귀도: 희귀 아이템 설명"),
+        _OFFICIAL_RARE.replace("희귀도: 희귀", "희귀도: 젬"),
+        _OFFICIAL_RARE.replace("죽음의 매듭", "메모: 회의 일정"),
+        _OFFICIAL_RARE.replace("루비 반지", "--------"),
+        _OFFICIAL_RARE.replace("루비 반지", "아이템 희귀도: 희귀"),
+        _OFFICIAL_RARE.replace("--------", "----"),
+        "아이템 희귀도: 희귀\n" + _OFFICIAL_RARE,
+        "아이템 착용 불가. 아이템 효과 미적용 추가 설명\n--------\n" + _OFFICIAL_RARE,
+        _OFFICIAL_RARE + "\nアイテムクラス: 指輪",
+        _OFFICIAL_RARE + "\n희귀도: 희귀",
+        _OFFICIAL_RARE + "\n" + _OFFICIAL_RARE,
+    ],
+)
+def test_official_item_clipboard_excludes_fragments_and_other_text(raw: str) -> None:
+    assert not is_official_item_clipboard(raw)
 
 
 def test_english_is_unchanged(normalizer: ItemClipboardNormalizer) -> None:

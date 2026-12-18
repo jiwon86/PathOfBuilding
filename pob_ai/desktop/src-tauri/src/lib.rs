@@ -39,15 +39,15 @@ use serde::Serialize;
 use serde_json::Value;
 use settings::{DesktopSettings, OverlayAppSettings, OverlayAppSettingsPatch, SettingsStore};
 use shortcuts::{DesktopState, HotkeyAction};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::ShortcutState;
@@ -68,6 +68,31 @@ const MAIN_USER_AGENT: &str = concat!(
     " (MainWindow)"
 );
 const TRAY_ID: &str = "pob-agent-tray";
+const CRAFT_HANDOFF_TTL_SECS: u64 = 30;
+const CRAFT_POE2_ONLY_ERR: &str = "크래프팅 매니저는 현재 PoE 2 장비만 지원합니다.";
+const CRAFT_NON_CRAFTABLE_ERR: &str =
+    "일반·마법·희귀 감정된 PoE 2 장비만 크래프팅 매니저로 바로 열 수 있습니다.";
+
+#[derive(Debug, Clone, Serialize)]
+struct CraftHandoffWirePayload<'a> {
+    id: u64,
+    game: &'a str,
+    raw: &'a str,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCraftHandoff {
+    id: u64,
+    game: String,
+    raw: String,
+    created_at: Instant,
+}
+
+impl PendingCraftHandoff {
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) <= Duration::from_secs(CRAFT_HANDOFF_TTL_SECS)
+    }
+}
 
 struct PendingPairing {
     device_code: String,
@@ -93,6 +118,7 @@ struct PendingDesktopRedeem {
 #[derive(Clone)]
 struct TrayItems {
     overlay: MenuItem<tauri::Wry>,
+    craft: MenuItem<tauri::Wry>,
     hud: MenuItem<tauri::Wry>,
     unlock_hud: MenuItem<tauri::Wry>,
     main: MenuItem<tauri::Wry>,
@@ -111,6 +137,9 @@ pub struct AppState {
     settings_open: AtomicBool,
     capture_in_flight: AtomicBool,
     main_opening: StdMutex<()>,
+    main_page_loaded: AtomicBool,
+    pending_craft_handoff: StdMutex<Option<PendingCraftHandoff>>,
+    next_handoff_id: AtomicU64,
     tray_items: StdMutex<Option<TrayItems>>,
     pending_pairing: Mutex<Option<PendingPairing>>,
     pending_google_login: Mutex<Option<oneshot::Sender<()>>>,
@@ -133,11 +162,13 @@ pub struct OverlayConnectionState {
     pub hotkey: String,
     pub toggle_app_hotkey: String,
     pub passive_hud_hotkey: String,
+    pub craft_hotkey: String,
     pub passive_hud_hotkey_conflict: Option<String>,
     pub passive_hud_visible: bool,
     pub passive_hud_click_through: bool,
     pub hotkey_conflict: Option<String>,
     pub toggle_app_hotkey_conflict: Option<String>,
+    pub craft_hotkey_conflict: Option<String>,
     pub running_game: Option<String>,
     pub settings: OverlayAppSettings,
     pub paired: bool,
@@ -220,6 +251,7 @@ impl AppState {
 
 struct TrayLabelSet {
     overlay: String,
+    craft: String,
     hud: String,
     unlock_hud: String,
     main: String,
@@ -229,16 +261,24 @@ struct TrayLabelSet {
 }
 
 fn tray_labels(config: &DesktopSettings) -> TrayLabelSet {
-    let (overlay, main, settings, quit) = match config.settings.lang.as_str() {
-        "en" => ("Open overlay", "Toggle POB AGENT", "Settings", "Quit"),
+    let (overlay, craft, main, settings, quit) = match config.settings.lang.as_str() {
+        "en" => (
+            "Open overlay",
+            "Open Crafting Manager",
+            "Toggle POB AGENT",
+            "Settings",
+            "Quit",
+        ),
         "ja" => (
             "オーバーレイを開く",
+            "クラフトマネージャーを開く",
             "POB AGENT を切り替え",
             "設定 (Settings)",
             "終了",
         ),
         _ => (
             "오버레이 열기",
+            "크래프팅 매니저 열기",
             "POB AGENT 앱 전환",
             "설정 (Settings)",
             "종료",
@@ -251,14 +291,18 @@ fn tray_labels(config: &DesktopSettings) -> TrayLabelSet {
     };
     TrayLabelSet {
         overlay: format!("{overlay} ({})", config.hotkey),
+        craft: format!("{craft} ({})", config.craft_hotkey),
         hud: format!("{hud} ({})", config.passive_hud_hotkey),
         unlock_hud: unlock.into(),
         main: format!("{main} ({})", config.toggle_app_hotkey),
         settings: settings.into(),
         quit: quit.into(),
         tooltip: format!(
-            "POB AGENT · {} / {} / {}",
-            config.hotkey, config.toggle_app_hotkey, config.passive_hud_hotkey
+            "POB AGENT · {} / {} / {} / {}",
+            config.hotkey,
+            config.craft_hotkey,
+            config.toggle_app_hotkey,
+            config.passive_hud_hotkey
         ),
     }
 }
@@ -268,6 +312,7 @@ fn sync_tray_labels(app: &AppHandle, state: &AppState) {
     let items = state.tray_items.lock().expect("tray items lock").clone();
     if let Some(items) = items {
         let _ = items.overlay.set_text(labels.overlay);
+        let _ = items.craft.set_text(labels.craft);
         let _ = items.hud.set_text(labels.hud);
         let _ = items.unlock_hud.set_text(labels.unlock_hud);
         let _ = items.main.set_text(labels.main);
@@ -288,11 +333,13 @@ fn local_connection_state(state: &AppState) -> OverlayConnectionState {
         hotkey: snapshot.config.hotkey,
         toggle_app_hotkey: snapshot.config.toggle_app_hotkey,
         passive_hud_hotkey: snapshot.config.passive_hud_hotkey,
+        craft_hotkey: snapshot.config.craft_hotkey,
         passive_hud_hotkey_conflict: snapshot.passive_hud_hotkey_conflict,
         passive_hud_visible: hud.visible,
         passive_hud_click_through: hud.click_through,
         hotkey_conflict: snapshot.hotkey_conflict,
         toggle_app_hotkey_conflict: snapshot.toggle_app_hotkey_conflict,
+        craft_hotkey_conflict: snapshot.craft_hotkey_conflict,
         running_game: running_game(),
         settings: snapshot.config.settings,
         paired: false,
@@ -783,6 +830,138 @@ fn spawn_startup_splash(app: &AppHandle, config: &DesktopSettings) {
     });
 }
 
+/// `main` 웹 창 초기 진입 URL을 고정 오리진과 허용 경로 기준으로 안전하게 조립한다.
+fn build_main_window_url(api_origin: &str, initial_path: Option<&str>) -> Result<Url, String> {
+    let base = Url::parse(api_origin).map_err(|_| "앱 주소 오류".to_string())?;
+    let Some(path) = initial_path else {
+        return Ok(base);
+    };
+    let candidate = base.join(path).map_err(|_| "앱 경로 오류".to_string())?;
+    if !is_allowed_main_webview_url(api_origin, &candidate) {
+        return Err("허용되지 않은 앱 경로입니다.".to_string());
+    }
+    Ok(candidate)
+}
+
+/// 크래프팅 메모리 Handoff JS 주입이 허용되는 일반 SPA 경로인지 검증한다.
+/// 고정 오리진과 정확히 일치해야 하며 `/api/auth/`, `/api/overlay/auth/`, `/overlay/pair`, `/admin`은 제외한다.
+fn is_craft_handoff_target_url(api_origin: &str, candidate: &Url) -> bool {
+    if !is_allowed_main_webview_url(api_origin, candidate) {
+        return false;
+    }
+    let path = candidate.path();
+    !(path == "/admin" || path.starts_with("/admin/") || path == "/api" || path.starts_with("/api/"))
+}
+
+fn has_pending_desktop_redeem(slot: &StdMutex<Option<PendingDesktopRedeem>>) -> bool {
+    slot.lock().ok().is_some_and(|g| g.is_some())
+}
+
+fn take_fresh_pending_craft_handoff(
+    slot: &StdMutex<Option<PendingCraftHandoff>>,
+    now: Instant,
+) -> Option<PendingCraftHandoff> {
+    let taken = slot.lock().ok().and_then(|mut g| g.take())?;
+    taken.is_fresh(now).then_some(taken)
+}
+
+/// 1회성 메모리 Handoff 페이로드를 표준 Base64로 인코딩해 JS 주입 스니펫을 생성한다.
+/// Base64 출력은 `[A-Za-z0-9+/=]` 문자만 포함하므로 문자열 탈출·JS 인젝션이 원천 불가능하다.
+fn build_craft_handoff_eval_script(id: u64, game: &str, raw: &str) -> Result<String, String> {
+    use base64::Engine as _;
+
+    let wire = CraftHandoffWirePayload { id, game, raw };
+    let json_bytes = serde_json::to_vec(&wire)
+        .map_err(|err| format!("크래프팅 연동 페이로드 직렬화 실패: {err}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&json_bytes);
+    debug_assert!(encoded
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')));
+    Ok(format!(
+        "(function(){{\n\
+  try {{\n\
+    var bin = atob(\"{encoded}\");\n\
+    var bytes = new Uint8Array(bin.length);\n\
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);\n\
+    var payload = JSON.parse(new TextDecoder(\"utf-8\").decode(bytes));\n\
+    window.__POB_DESKTOP_CRAFT_HANDOFF__ = payload;\n\
+    window.dispatchEvent(new CustomEvent(\"pob-desktop-craft-handoff\", {{ detail: payload }}));\n\
+  }} catch (_) {{}}\n\
+}})();"
+    ))
+}
+
+/// 실행 직전 `main` 창의 현재 URL이 고정 오리진 일반 SPA 경로인지 재검증한 뒤 1회성 Handoff를 실행한다.
+fn deliver_craft_handoff(
+    main_win: &WebviewWindow,
+    api_origin: &str,
+    handoff: &PendingCraftHandoff,
+) -> Result<(), String> {
+    let current_url = main_win
+        .url()
+        .map_err(|err| format!("POB AGENT 창 주소 확인 실패: {err}"))?;
+    if !is_craft_handoff_target_url(api_origin, &current_url) {
+        return Err("허용되지 않은 페이지에서는 크래프팅 연동을 실행할 수 없습니다.".into());
+    }
+    let script = build_craft_handoff_eval_script(handoff.id, &handoff.game, &handoff.raw)?;
+    main_win
+        .eval(&script)
+        .map_err(|err| format!("크래프팅 매니저로 아이템 전달 실패: {err}"))
+}
+
+/// 명백한 비제작 대상(고유·화폐·젬 또는 미확인 아이템)인지 헤더와 메타 줄로 빠르게 사전 판별한다.
+/// 판별이 불명확한 경우에는 차단하지 않고 `/craft` 정식 검증으로 통과시킨다.
+fn is_obviously_non_craftable_clipboard(raw: &str) -> bool {
+    for line in raw.lines().take(8) {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed
+            .split_once(':')
+            .or_else(|| trimmed.split_once('：'))
+        {
+            let key_trimmed = key.trim();
+            let is_rarity_header = key_trimmed.eq_ignore_ascii_case("Rarity")
+                || matches!(
+                    key_trimmed,
+                    "아이템 희귀도" | "희귀도" | "아이템 등급" | "レアリティ"
+                );
+            if is_rarity_header {
+                let norm = val.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "unique"
+                        | "currency"
+                        | "gem"
+                        | "skill gem"
+                        | "foil"
+                        | "relic"
+                        | "foil unique"
+                        | "unique (foil)"
+                        | "고유"
+                        | "화폐"
+                        | "젬"
+                        | "스킬 젬"
+                        | "포일"
+                        | "유물"
+                        | "ユニーク"
+                        | "カレンシー"
+                        | "ジェム"
+                        | "スキルジェム"
+                        | "フォイル"
+                        | "フォイルユニーク"
+                        | "レリック"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("Unidentified") || trimmed == "미확인" || trimmed == "未鑑定"
+    })
+}
+
 /// POB AGENT 앱 창(`main`)을 연다.
 /// - remote capability 0 유지(IPC 비노출)
 /// - Google 로그인(`/api/auth/google/start`) 클릭 시 시스템 브라우저 RFC 8252 + PKCE 루프백으로 전환해
@@ -791,9 +970,19 @@ fn open_public_main_window(
     app: &AppHandle,
     state: &Arc<AppState>,
     toggle_if_focused: bool,
+    initial_path: Option<&str>,
 ) -> Result<WebviewWindow, String> {
-    // All callers run off the Windows event loop. Serialize creation with OAuth.
+    // 모든 호출자는 Windows 이벤트 루프 밖에서 실행되며 OAuth·크래프팅 창 생성과 직렬화한다.
     let _opening = state.main_opening.lock().expect("main window lock");
+    open_public_main_window_locked(app, state, toggle_if_focused, initial_path)
+}
+
+fn open_public_main_window_locked(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    toggle_if_focused: bool,
+    initial_path: Option<&str>,
+) -> Result<WebviewWindow, String> {
     let window_error = |err| format!("POB AGENT 창 전환 실패: {err}");
     if let Some(win) = app.get_webview_window(MAIN_LABEL) {
         if toggle_if_focused
@@ -810,12 +999,15 @@ fn open_public_main_window(
         return Ok(win);
     }
     let api_origin = state.api.origin().to_string();
-    let url = Url::parse(&api_origin).map_err(|_| "앱 주소 오류".to_string())?;
+    let url = build_main_window_url(&api_origin, initial_path)?;
     let guard_origin = api_origin.clone();
     let load_origin = api_origin;
     let app_for_nav = app.clone();
     let state_for_nav = state.clone();
     let state_for_load = state.clone();
+    let state_for_destroy = state.clone();
+
+    state.main_page_loaded.store(false, Ordering::SeqCst);
 
     let win = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(url))
         .user_agent(MAIN_USER_AGENT)
@@ -861,29 +1053,147 @@ fn open_public_main_window(
             }
             false
         })
-        .on_page_load(move |_window, payload| {
+        .on_page_load(move |window, payload| {
+            match payload.event() {
+                PageLoadEvent::Started => {
+                    state_for_load
+                        .main_page_loaded
+                        .store(false, Ordering::SeqCst);
+                }
+                PageLoadEvent::Finished => {
+                    state_for_load
+                        .main_page_loaded
+                        .store(true, Ordering::SeqCst);
+                }
+            }
+
             handle_redeem_page_load(
                 &state_for_load.pending_desktop_redeem,
                 &load_origin,
                 payload.event(),
                 payload.url(),
             );
+
+            // 로드 완료 + 데스크톱 세션 교환 미진행 + 일반 SPA 경로인 경우에만 대기 중인 크래프팅 아이템을 1회 전달한다.
+            if matches!(payload.event(), PageLoadEvent::Finished)
+                && !has_pending_desktop_redeem(&state_for_load.pending_desktop_redeem)
+                && is_craft_handoff_target_url(&load_origin, payload.url())
+            {
+                if let Some(handoff) = take_fresh_pending_craft_handoff(
+                    &state_for_load.pending_craft_handoff,
+                    Instant::now(),
+                ) {
+                    if deliver_craft_handoff(&window, &load_origin, &handoff).is_err() {
+                        diagnostics::log("Failed to deliver pending craft handoff on page load");
+                    }
+                }
+            }
         })
         .build()
         .map_err(window_error)?;
     window_bounds::restore(&win, state, false);
     window_bounds::watch(&win);
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            state_for_destroy
+                .main_page_loaded
+                .store(false, Ordering::SeqCst);
+        }
+    });
     win.show().map_err(window_error)?;
     win.set_focus().map_err(window_error)?;
     Ok(win)
+}
+
+/// 인게임 클립보드 아이템을 원격 `main` 창(capability 0 유지)의 `/craft`로 1회성 메모리 Handoff 전달한다.
+/// - 웜 스타트(로드 완료된 일반 SPA): 열린 `activeBuild` 상태를 유지한 채 즉시 커스텀 이벤트를 발행한다.
+/// - 콜드 스타트·로딩 중·`/admin` 등 비허용 경로: 대기 슬롯에 보관 후 `/craft` 로드 완료 시 1회 자동 플러시한다.
+fn open_main_window_with_craft_item(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    game: &str,
+    raw: String,
+) -> Result<(), String> {
+    let _opening = state.main_opening.lock().expect("main window lock");
+    let api_origin = state.api.origin();
+    let handoff = PendingCraftHandoff {
+        id: state.next_handoff_id.fetch_add(1, Ordering::SeqCst),
+        game: game.to_string(),
+        raw,
+        created_at: Instant::now(),
+    };
+    let window_error = |err| format!("POB AGENT 창 전환 실패: {err}");
+
+    if let Some(main_win) = app.get_webview_window(MAIN_LABEL) {
+        main_win.unminimize().map_err(window_error)?;
+        main_win.show().map_err(window_error)?;
+        main_win.set_focus().map_err(window_error)?;
+
+        let redeem_active = has_pending_desktop_redeem(&state.pending_desktop_redeem);
+        let current_url = main_win.url().ok();
+        let target_ok = current_url
+            .as_ref()
+            .is_some_and(|u| is_craft_handoff_target_url(api_origin, u));
+
+        if state.main_page_loaded.load(Ordering::SeqCst) && !redeem_active && target_ok {
+            if let Ok(mut guard) = state.pending_craft_handoff.lock() {
+                *guard = None;
+            }
+            return deliver_craft_handoff(&main_win, api_origin, &handoff);
+        }
+
+        if let Ok(mut guard) = state.pending_craft_handoff.lock() {
+            *guard = Some(handoff);
+        }
+
+        if !redeem_active {
+            if !target_ok {
+                state.main_page_loaded.store(false, Ordering::SeqCst);
+                let craft_url = build_main_window_url(api_origin, Some("/craft"))?;
+                main_win
+                    .navigate(craft_url)
+                    .map_err(|err| format!("크래프팅 매니저 이동 실패: {err}"))?;
+            } else if state.main_page_loaded.load(Ordering::SeqCst) {
+                // 대기 슬롯 기록 직전 로드 완료 이벤트와 경합한 경우 누락 없이 즉시 1회 소비한다.
+                if let Some(pending) =
+                    take_fresh_pending_craft_handoff(&state.pending_craft_handoff, Instant::now())
+                {
+                    return deliver_craft_handoff(&main_win, api_origin, &pending);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // 콜드 스타트: 새 창 생성 전 대기 슬롯을 먼저 채워 초기 `/craft` 로드 완료 시 1회 자동 플러시한다.
+    if let Ok(mut guard) = state.pending_craft_handoff.lock() {
+        *guard = Some(handoff);
+    }
+    if let Err(err) = open_public_main_window_locked(app, state, false, Some("/craft")) {
+        if let Ok(mut guard) = state.pending_craft_handoff.lock() {
+            *guard = None;
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn toggle_main_from_event(app: &AppHandle, state: &Arc<AppState>) {
     let app = app.clone();
     let state = state.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if open_public_main_window(&app, &state, true).is_err() {
+        if open_public_main_window(&app, &state, true, None).is_err() {
             diagnostics::log("Could not toggle main window");
+        }
+    });
+}
+
+fn open_craft_main_from_event(app: &AppHandle, state: &Arc<AppState>) {
+    let app = app.clone();
+    let state = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if open_public_main_window(&app, &state, false, Some("/craft")).is_err() {
+            diagnostics::log("Could not open crafting manager window");
         }
     });
 }
@@ -1059,7 +1369,7 @@ async fn start_desktop_web_google_login(
 
                 // 4) `main` 창 확보(닫혔다면 재오픈) 후 쿠키 주입 + `/api/auth/desktop/redeem` 1회 실행
                 let main_existed = app.get_webview_window(MAIN_LABEL).is_some();
-                let Ok(main_win) = open_public_main_window(&app, &state, false) else {
+                let Ok(main_win) = open_public_main_window(&app, &state, false, None) else {
                     write_html_result(
                         &mut stream,
                         500,
@@ -1307,6 +1617,50 @@ async fn overlay_set_passive_hud_hotkey(
 }
 
 #[tauri::command]
+async fn overlay_set_craft_hotkey(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    hotkey: String,
+) -> Result<OverlayConnectionState, String> {
+    ensure_overlay_window(&window)?;
+    shortcuts::change(&app, &state, HotkeyAction::Craft, &hotkey).await?;
+    Ok(fetch_connection_state(&state).await)
+}
+
+/// 오버레이에서 현재 아이템을 POB AGENT 메인 창(`/craft`) 크래프팅 매니저로 1회성 메모리 Handoff 전달한다.
+#[tauri::command]
+async fn overlay_open_craft_item(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    raw: String,
+    game: String,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    let validated = validate_poe_clipboard(&raw)?;
+    if !game.trim().eq_ignore_ascii_case("poe2") {
+        return Err(CRAFT_POE2_ONLY_ERR.into());
+    }
+    if is_obviously_non_craftable_clipboard(&validated) {
+        return Err(CRAFT_NON_CRAFTABLE_ERR.into());
+    }
+    hide_overlay(&app, &window, &state).await?;
+    let app_clone = app.clone();
+    let state_clone = state.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        open_main_window_with_craft_item(&app_clone, &state_clone, "poe2", validated)
+    })
+    .await
+    .map_err(|_| "크래프팅 매니저 창을 열지 못했습니다.".to_string())?;
+    if let Err(err) = result {
+        show_overlay_window(&app);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn overlay_get_update_status(
     window: WebviewWindow,
     updates: State<'_, updater::DesktopUpdater>,
@@ -1427,7 +1781,7 @@ async fn overlay_open_main_app(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     ensure_overlay_window(&window)?;
-    open_public_main_window(&app, &state, true).map(|_| ())
+    open_public_main_window(&app, &state, true, None).map(|_| ())
 }
 
 #[tauri::command]
@@ -2072,6 +2426,9 @@ pub fn run() {
         settings_open: AtomicBool::new(false),
         capture_in_flight: AtomicBool::new(false),
         main_opening: StdMutex::new(()),
+        main_page_loaded: AtomicBool::new(false),
+        pending_craft_handoff: StdMutex::new(None),
+        next_handoff_id: AtomicU64::new(1),
         tray_items: StdMutex::new(None),
         pending_pairing: Mutex::new(None),
         pending_google_login: Mutex::new(None),
@@ -2101,19 +2458,22 @@ pub fn run() {
                         return;
                     }
                     let snapshot = state_for_shortcut.desktop().clone();
-                    match snapshot.action(shortcut) {
+                    let action = match snapshot.action(shortcut) {
                         None => return,
                         Some(HotkeyAction::Toggle) => {
                             toggle_main_from_event(app, &state_for_shortcut);
                             return;
                         }
-                        Some(HotkeyAction::Price) => {}
                         Some(HotkeyAction::PassiveHud) => {
                             passive_hud::dispatch(app, HudAction::Toggle);
                             return;
                         }
-                    }
-                    let active_text = snapshot.config.hotkey;
+                        Some(action @ (HotkeyAction::Price | HotkeyAction::Craft)) => action,
+                    };
+                    let active_text = match action {
+                        HotkeyAction::Craft => snapshot.config.craft_hotkey,
+                        _ => snapshot.config.hotkey,
+                    };
                     let restore_clipboard = snapshot.config.settings.restore_clipboard;
                     if state_for_shortcut
                         .capture_in_flight
@@ -2123,9 +2483,17 @@ pub fn run() {
                         return;
                     }
 
+                    struct CaptureInFlightGuard(Arc<AppState>);
+                    impl Drop for CaptureInFlightGuard {
+                        fn drop(&mut self) {
+                            self.0.capture_in_flight.store(false, Ordering::SeqCst);
+                        }
+                    }
+
                     let app_clone = app.clone();
                     let state_done = state_for_shortcut.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        let _guard = CaptureInFlightGuard(state_done.clone());
                         // 오버레이가 이미 열려 포커스를 쥐고 있었다면 먼저 숨기고 커서 아래 PoE 창으로 포커스를 복구한다.
                         let mut focus_switched = false;
                         if is_foreground_our_process() {
@@ -2143,14 +2511,62 @@ pub fn run() {
                             std::thread::sleep(Duration::from_millis(55));
                         }
 
-                        // 포커스가 게임(PoE)에 남아 있는 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 후 오버레이 표시
+                        // 포커스가 게임(PoE)에 남아 있는 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 수행
                         let payload = capture_clipboard(&app_clone, &active_text, restore_clipboard);
-                        if let Some(win) = app_clone.get_webview_window(OVERLAY_LABEL) {
-                            window_bounds::restore(&win, &state_done, true);
+                        let emit_to_overlay = |notice_payload: ClipboardCapturePayload| {
+                            if let Some(win) = app_clone.get_webview_window(OVERLAY_LABEL) {
+                                window_bounds::restore(&win, &state_done, true);
+                            }
+                            show_overlay_window(&app_clone);
+                            let _ = app_clone.emit_to(
+                                OVERLAY_LABEL,
+                                "overlay-clipboard-item",
+                                notice_payload,
+                            );
+                        };
+
+                        if action == HotkeyAction::Price {
+                            emit_to_overlay(payload);
+                            return;
                         }
-                        show_overlay_window(&app_clone);
-                        let _ = app_clone.emit_to(OVERLAY_LABEL, "overlay-clipboard-item", payload);
-                        state_done.capture_in_flight.store(false, Ordering::SeqCst);
+
+                        // 크래프팅 바로 열기 단축키(기본 Ctrl+Alt+D): 오류·권한·PoE1·명백한 비제작 대상은 오버레이에 안내한다.
+                        if payload.elevation_required
+                            || payload.rejected_reason.is_some()
+                            || payload.text.is_none()
+                        {
+                            emit_to_overlay(payload);
+                            return;
+                        }
+                        if payload.detected_game.as_deref() == Some("poe1") {
+                            emit_to_overlay(ClipboardCapturePayload {
+                                text: None,
+                                rejected_reason: Some(CRAFT_POE2_ONLY_ERR.into()),
+                                elevation_required: false,
+                                detected_game: payload.detected_game,
+                            });
+                            return;
+                        }
+                        let raw = payload.text.expect("checked above");
+                        if is_obviously_non_craftable_clipboard(&raw) {
+                            emit_to_overlay(ClipboardCapturePayload {
+                                text: None,
+                                rejected_reason: Some(CRAFT_NON_CRAFTABLE_ERR.into()),
+                                elevation_required: false,
+                                detected_game: payload.detected_game,
+                            });
+                            return;
+                        }
+                        if let Err(err) =
+                            open_main_window_with_craft_item(&app_clone, &state_done, "poe2", raw)
+                        {
+                            emit_to_overlay(ClipboardCapturePayload {
+                                text: None,
+                                rejected_reason: Some(err),
+                                elevation_required: false,
+                                detected_game: payload.detected_game,
+                            });
+                        }
                     });
                 })
                 .build(),
@@ -2164,6 +2580,8 @@ pub fn run() {
             }
             let show_overlay =
                 MenuItemBuilder::with_id("show_overlay", initial_tray.overlay).build(app)?;
+            let open_craft =
+                MenuItemBuilder::with_id("open_craft", initial_tray.craft).build(app)?;
             let open_web = MenuItemBuilder::with_id("open_web", initial_tray.main).build(app)?;
             let hud = MenuItemBuilder::with_id("toggle_hud", initial_tray.hud).build(app)?;
             let unlock_hud = MenuItemBuilder::with_id("unlock_hud", initial_tray.unlock_hud).build(app)?;
@@ -2175,6 +2593,7 @@ pub fn run() {
             let quit = MenuItemBuilder::with_id("quit", initial_tray.quit).build(app)?;
             *state_for_setup.tray_items.lock().expect("tray items lock") = Some(TrayItems {
                 overlay: show_overlay.clone(),
+                craft: open_craft.clone(),
                 hud: hud.clone(),
                 unlock_hud: unlock_hud.clone(),
                 main: open_web.clone(),
@@ -2182,7 +2601,16 @@ pub fn run() {
                 quit: quit.clone(),
             });
             let menu = MenuBuilder::new(app)
-                .items(&[&show_overlay, &open_web, &hud, &unlock_hud, &open_settings, &update, &quit])
+                .items(&[
+                    &show_overlay,
+                    &open_craft,
+                    &open_web,
+                    &hud,
+                    &unlock_hud,
+                    &open_settings,
+                    &update,
+                    &quit,
+                ])
                 .build()?;
 
             let state_for_menu = state_for_setup.clone();
@@ -2191,6 +2619,7 @@ pub fn run() {
                 .tooltip(initial_tray.tooltip)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show_overlay" => show_overlay_window(app),
+                    "open_craft" => open_craft_main_from_event(app, &state_for_menu),
                     "toggle_hud" => passive_hud::dispatch(app, HudAction::Toggle),
                     "unlock_hud" => passive_hud::dispatch(app, HudAction::ClickThrough(false)),
                     "open_web" => toggle_main_from_event(app, &state_for_menu),
@@ -2242,6 +2671,8 @@ pub fn run() {
             overlay_hide_passive_hud,
             overlay_set_passive_hud_click_through,
             overlay_set_passive_hud_hotkey,
+            overlay_set_craft_hotkey,
+            overlay_open_craft_item,
             overlay_get_update_status,
             overlay_check_update,
             overlay_install_update,
@@ -2327,9 +2758,14 @@ mod tests {
         config.toggle_app_hotkey = "Alt+J".into();
         let labels = tray_labels(&config);
         assert_eq!(labels.overlay, "Open overlay (Ctrl+D)");
+        assert_eq!(labels.craft, "Open Crafting Manager (Ctrl+Alt+D)");
         assert_eq!(labels.main, "Toggle POB AGENT (Alt+J)");
         assert_eq!(labels.settings, "Settings");
-        assert!(labels.tooltip.contains("Ctrl+D") && labels.tooltip.contains("Alt+J"));
+        assert!(
+            labels.tooltip.contains("Ctrl+D")
+                && labels.tooltip.contains("Ctrl+Alt+D")
+                && labels.tooltip.contains("Alt+J")
+        );
     }
 
     fn arm_slot(
@@ -2427,20 +2863,144 @@ mod tests {
         let mut config = DesktopSettings::default();
         let ko = tray_labels(&config);
         assert!(ko.overlay.contains("오버레이 열기"));
+        assert_eq!(ko.craft, "크래프팅 매니저 열기 (Ctrl+Alt+D)");
         assert!(ko.settings.contains("Settings"));
         assert_eq!(ko.quit, "종료");
+        assert!(ko.tooltip.contains("Ctrl+Alt+D"));
 
         config.settings.lang = "en".into();
         let en = tray_labels(&config);
         assert!(en.overlay.contains("Open overlay"));
+        assert_eq!(en.craft, "Open Crafting Manager (Ctrl+Alt+D)");
         assert_eq!(en.settings, "Settings");
         assert_eq!(en.quit, "Quit");
 
         config.settings.lang = "ja".into();
         let ja = tray_labels(&config);
         assert!(ja.overlay.contains("オーバーレイを開く"));
+        assert_eq!(ja.craft, "クラフトマネージャーを開く (Ctrl+Alt+D)");
         assert!(ja.main.contains("切り替え"));
         assert!(ja.settings.contains("設定"));
         assert_eq!(ja.quit, "終了");
+    }
+
+    #[test]
+    fn craft_handoff_script_encodes_base64_payload_safely_and_roundtrips() {
+        use base64::Engine as _;
+
+        let raw = "아이템 종류: 반지\n아이템 희귀도: 희귀\n\"</script><img onerror=alert(1)>`\\'\n루비 반지";
+        let script = build_craft_handoff_eval_script(42, "poe2", raw).unwrap();
+        assert!(script.contains("window.__POB_DESKTOP_CRAFT_HANDOFF__ = payload;"));
+        assert!(script.contains(
+            "window.dispatchEvent(new CustomEvent(\"pob-desktop-craft-handoff\", { detail: payload }));"
+        ));
+        assert!(
+            !script.contains("</script>"),
+            "원문 문자열이 Base64 바깥으로 직접 노출되면 안 된다"
+        );
+
+        let start = script.find("atob(\"").unwrap() + 6;
+        let end = start + script[start..].find("\")").unwrap();
+        let b64 = &script[start..end];
+        assert!(b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')));
+        let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "id": 42,
+                "game": "poe2",
+                "raw": raw,
+            })
+        );
+    }
+
+    #[test]
+    fn craft_handoff_url_guard_and_ttl_enforce_security_and_once_delivery() {
+        let origin = "https://pobagent.com";
+        assert_eq!(
+            build_main_window_url(origin, Some("/craft")).unwrap().as_str(),
+            "https://pobagent.com/craft"
+        );
+        assert!(build_main_window_url(origin, Some("https://evil.example/craft")).is_err());
+        assert!(build_main_window_url(origin, Some("/api/auth/google/start")).is_err());
+
+        for ok_url in [
+            "https://pobagent.com/",
+            "https://pobagent.com/craft",
+            "https://pobagent.com/b/abc123",
+            "https://pobagent.com/db/poe2/items",
+        ] {
+            assert!(
+                is_craft_handoff_target_url(origin, &Url::parse(ok_url).unwrap()),
+                "{ok_url}"
+            );
+        }
+        for blocked_url in [
+            "https://pobagent.com/admin",
+            "https://pobagent.com/admin/logs",
+            "https://pobagent.com/overlay/pair",
+            "https://pobagent.com/api/auth/desktop/redeem",
+            "https://pobagent.com/api/health",
+            "https://evil.example/craft",
+        ] {
+            assert!(
+                !is_craft_handoff_target_url(origin, &Url::parse(blocked_url).unwrap()),
+                "{blocked_url}"
+            );
+        }
+
+        let now = Instant::now();
+        let slot = StdMutex::new(Some(PendingCraftHandoff {
+            id: 7,
+            game: "poe2".into(),
+            raw: "Rarity: Rare\nTest".into(),
+            created_at: now,
+        }));
+        // 30초 이내는 1회만 소비되고 두 번째 호출은 None이다.
+        let taken = take_fresh_pending_craft_handoff(&slot, now + Duration::from_secs(30));
+        assert_eq!(taken.map(|h| h.id), Some(7));
+        assert!(take_fresh_pending_craft_handoff(&slot, now + Duration::from_secs(30)).is_none());
+
+        // 30초 초과 페이로드는 만료 폐기된다.
+        *slot.lock().unwrap() = Some(PendingCraftHandoff {
+            id: 8,
+            game: "poe2".into(),
+            raw: "Rarity: Rare\nExpired".into(),
+            created_at: now,
+        });
+        assert!(take_fresh_pending_craft_handoff(&slot, now + Duration::from_secs(31)).is_none());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn non_craftable_clipboard_filter_blocks_obvious_non_targets_and_passes_craftable_or_uncertain() {
+        for blocked in [
+            "Item Class: Belts\nRarity: Unique\nHeadhunter\nHeavy Belt",
+            "아이템 종류: 허리띠\n아이템 희귀도: 고유\n헤드헌터\n무거운 허리띠",
+            "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb",
+            "아이템 종류: 화폐\n아이템 희귀도: 화폐\n신성한 오브",
+            "Item Class: Skill Gems\nRarity: Gem\nLightning Arrow",
+            "아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n번개 화살",
+            "Item Class: Rings\nRarity: Rare\nRuby Ring\n--------\nUnidentified",
+            "아이템 종류: 반지\n아이템 희귀도: 희귀\n루비 반지\n--------\n미확인",
+            "アイテムクラス: 指輪\nレアリティ: ユニーク\nテスト",
+            "アイテムクラス: 指輪\nレアリティ: レア\nテスト\n--------\n未鑑定",
+        ] {
+            assert!(is_obviously_non_craftable_clipboard(blocked), "{blocked}");
+        }
+
+        for allowed in [
+            "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82",
+            "Item Class: Rings\nRarity: Magic\nFlaming Ruby Ring\n--------\nItem Level: 82",
+            "Item Class: Rings\nRarity: Rare\nStorm Loop\nRuby Ring\n--------\nItem Level: 82",
+            "아이템 종류: 반지\n아이템 희귀도: 희귀\n폭풍의 고리\n루비 반지\n--------\n아이템 레벨: 82",
+            "아이템 종류: 반지\n아이템 희귀도: 일반\n루비 반지",
+            "Item Class: Unknown Class\nMystery Item",
+        ] {
+            assert!(!is_obviously_non_craftable_clipboard(allowed), "{allowed}");
+        }
     }
 }

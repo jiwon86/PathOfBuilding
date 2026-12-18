@@ -15,6 +15,7 @@ from starlette.routing import Route
 
 from pob_ai.engine import EngineError
 
+from .admin_error_logs import attach_item_clipboard
 from .auth_api import GoogleAuthController, pkce_challenge
 from .auth_store import UserRecord
 from .db_store import DbUnavailableError
@@ -176,9 +177,13 @@ class OverlayApi:
             raise OverlayError(
                 "invalid_request", "게임과 아이템 원문을 확인해 주세요", 400
             )
+        unresolved_lines: list[str] = []
         try:
             item, detail = await asyncio.to_thread(
-                self.clipboard.normalize_trade_with_diagnostics, game, raw
+                self.clipboard.normalize_trade_with_diagnostics,
+                game,
+                raw,
+                unresolved_lines=unresolved_lines,
             )
         except (DbUnavailableError, I18nBundleError):
             raise OverlayError(
@@ -187,12 +192,16 @@ class OverlayApi:
         if item is None:
             message = "아이템을 식별할 수 없습니다"
             request.state.error_log = {
+                "category": "item_error",
                 "code": "item_unresolved",
                 "message": message,
                 "game": game,
                 "feature": "overlay_price_check",
                 "detail": detail,
             }
+            attach_item_clipboard(
+                request.state.error_log, raw, detail, unresolved_lines=unresolved_lines
+            )
             raise OverlayError("item_unresolved", message, 422)
         request.state.usage_event = ("overlay_price_check", game)
         return _response(item)

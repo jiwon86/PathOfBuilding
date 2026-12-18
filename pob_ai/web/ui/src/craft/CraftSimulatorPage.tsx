@@ -57,6 +57,7 @@ import {
 } from "./craftEngine";
 import { createPrngState, type PrngState } from "./prng";
 import { craftPath } from "./route";
+import type { DesktopCraftHandoffPayload } from "./desktopHandoff";
 import { CraftBaseSelector } from "./CraftBaseSelector";
 import { CraftHoverTooltip, type CraftHoverTooltipData } from "./CraftHoverTooltip";
 import { CraftWeightPolicyBadge } from "./CraftWeightPolicyBadge";
@@ -83,6 +84,8 @@ export interface CraftSimulatorPageProps {
   onNavigate: (url: string, replace?: boolean) => void;
   onReturnToBuild?: () => void;
   onEquipToBuild?: (slot: string, raw: string, expectedRevision?: number) => Promise<void>;
+  desktopHandoff?: DesktopCraftHandoffPayload | null;
+  onConsumeDesktopHandoff?: (id: number) => void;
 }
 
 type HeldTool =
@@ -143,6 +146,8 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   onNavigate,
   onReturnToBuild,
   onEquipToBuild,
+  desktopHandoff = null,
+  onConsumeDesktopHandoff,
 }) => {
   const { isKo, lang } = useI18n();
   const t = useCallback((ko: string, en: string, ja?: string) => {
@@ -216,7 +221,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
 
   // 진행 단계 (1단계 베이스 선선택 → 2단계 화폐 보관함 크래프팅) 및 모달·검색 상태
   const [stage, setStage] = useState<"select_base" | "workbench">(() =>
-    slotParam || baseParam ? "workbench" : "select_base",
+    desktopHandoff || slotParam || baseParam ? "workbench" : "select_base",
   );
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [pasteDraft, setPasteDraft] = useState("");
@@ -234,14 +239,22 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   const [autoRollLimit, setAutoRollLimit] = useState<number>(500);
   const [mcTrials, setMcTrials] = useState<number>(2000);
 
-  // 활성 빌드 슬롯 연동 & 디바운스 PoB 비교 상태
+  // 활성 빌드 슬롯 연동 · 데스크톱 handoff 반입 및 디바운스 PoB 비교 상태
   const [targetEquipSlot, setTargetEquipSlot] = useState<string>(slotParam);
   const [importingSlot, setImportingSlot] = useState(false);
+  const [importingHandoff, setImportingHandoff] = useState(false);
   const [equippingBusy, setEquippingBusy] = useState(false);
   const [pobComparing, setPobComparing] = useState(false);
   const [pobCompareResults, setPobCompareResults] = useState<SlotCompareEntry[]>([]);
   const [pobCompareError, setPobCompareError] = useState<string | null>(null);
   const lastImportedKeyRef = useRef<string>("");
+  const lastConsumedHandoffIdRef = useRef<number | null>(null);
+  const handoffReqSeqRef = useRef(0);
+  const handoffAbortRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
+  const hasCurrentItemRef = useRef(false);
+  const onConsumeDesktopHandoffRef = useRef(onConsumeDesktopHandoff);
+  onConsumeDesktopHandoffRef.current = onConsumeDesktopHandoff;
 
   // 마우스 추적 화폐 스프라이트 ref (리렌더 없이 transform 직접 갱신)
   const cursorOrbRef = useRef<HTMLDivElement | null>(null);
@@ -354,6 +367,109 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     [worker],
   );
 
+  // 언마운트 시 진행 중인 데스크톱 handoff 요청만 안전하게 정리한다.
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      handoffAbortRef.current?.abort();
+    };
+  }, []);
+
+  // 클립보드 붙여넣기·데스크톱 앱 handoff가 공유하는 인게임 아이템 정상 반입 경로
+  const importCraftItemFromText = useCallback(
+    async (text: string, source: "paste" | "desktop", signal?: AbortSignal): Promise<boolean> => {
+      if (!compiled) return false;
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      const res = await api.craftImportText({ game, text: trimmed }, signal);
+      if (signal?.aborted || !isMountedRef.current) return false;
+      const [hydrated, nextP] = hydrateImportedCraftItem(compiled, res.item, createPrngState());
+      const base = compiled.baseById.get(hydrated.baseId);
+      if (base?.equipSlots[0]) setTargetEquipSlot(base.equipSlots[0]);
+      setHeldTool(null);
+      resetHistoryWithItem(
+        hydrated,
+        nextP,
+        source === "desktop"
+          ? `인게임 연동 (${hydrated.name})`
+          : `클립보드 반입 (${hydrated.name})`,
+        source === "desktop"
+          ? `Desktop Handoff (${hydrated.name})`
+          : `Imported (${hydrated.name})`,
+      );
+      setStage("workbench");
+      if (res.warnings?.length) {
+        setBannerNotice({ kind: "warn", text: res.warnings[0] });
+      } else {
+        setBannerNotice({
+          kind: "info",
+          text:
+            source === "desktop"
+              ? t(
+                  "데스크톱 앱에서 전달한 인게임 아이템을 작업대에 불러왔습니다.",
+                  "Loaded in-game item from desktop app onto the crafting bench.",
+                  "デスクトップアプリから送られたゲーム内アイテムを作業台に読み込みました。",
+                )
+              : t(
+                  "인게임 아이템을 작업대에 정확히 불러왔습니다.",
+                  "Imported item onto the crafting bench.",
+                  "ゲーム内アイテムを作業台に読み込みました。",
+                ),
+        });
+      }
+      return true;
+    },
+    [compiled, game, resetHistoryWithItem, t],
+  );
+
+  // 데스크톱 앱에서 전달된 인게임 아이템 원문을 규칙 번들 준비 즉시 작업대로 자동 반입한다.
+  useEffect(() => {
+    if (!compiled || compiled.bundle.game !== game || !desktopHandoff) return;
+    if (desktopHandoff.game !== game) return;
+    if (lastConsumedHandoffIdRef.current === desktopHandoff.id) return;
+
+    const handoffId = desktopHandoff.id;
+    const handoffRaw = desktopHandoff.raw;
+    const handoffKey = `handoff:${handoffId}`;
+
+    lastConsumedHandoffIdRef.current = handoffId;
+    lastImportedKeyRef.current = handoffKey;
+    onConsumeDesktopHandoffRef.current?.(handoffId);
+
+    handoffAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    handoffAbortRef.current = ctrl;
+    const reqSeq = ++handoffReqSeqRef.current;
+
+    setImportingHandoff(true);
+    setStage("workbench");
+
+    void importCraftItemFromText(handoffRaw, "desktop", ctrl.signal)
+      .then((ok) => {
+        if (!ok || !isMountedRef.current || reqSeq !== handoffReqSeqRef.current) return;
+        lastImportedKeyRef.current = handoffKey;
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted || !isMountedRef.current || reqSeq !== handoffReqSeqRef.current) {
+          return;
+        }
+        setBannerNotice({ kind: "error", text: formatApiError(err, isKo) });
+        setPasteDraft(handoffRaw);
+        if (!hasCurrentItemRef.current) {
+          if (lastImportedKeyRef.current === handoffKey) {
+            lastImportedKeyRef.current = "";
+          }
+          setStage("select_base");
+        }
+      })
+      .finally(() => {
+        if (isMountedRef.current && reqSeq === handoffReqSeqRef.current) {
+          setImportingHandoff(false);
+        }
+      });
+  }, [compiled, game, desktopHandoff, importCraftItemFromText, isKo]);
+
   // 초기 아이템 또는 URL(?slot=... / ?base=...) 세팅
   useEffect(() => {
     if (!compiled) return;
@@ -426,7 +542,14 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     }
 
     // 3) 파라미터 없이 /craft로 직접 진입한 경우 베이스 선선택 화면(1단계)을 먼저 연다
-    if (!slotParam && !baseParam) {
+    //    (단, 데스크톱 handoff 대기·반입 중이거나 handoff로 불러온 작업대가 열려 있으면 유지한다)
+    if (
+      !slotParam &&
+      !baseParam &&
+      !desktopHandoff &&
+      !importingHandoff &&
+      !lastImportedKeyRef.current.startsWith("handoff:")
+    ) {
       setStage("select_base");
     }
   }, [compiled, slotParam, baseParam, ilvlParam, activeBuild?.sessionId, game]);
@@ -436,6 +559,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     [historyNodes, currentNodeId],
   );
   const currentItem = currentNode?.item ?? null;
+  hasCurrentItemRef.current = Boolean(currentItem);
   const currentBase: CraftBaseDef | null = useMemo(
     () => (compiled && currentItem ? compiled.baseById.get(currentItem.baseId) ?? null : null),
     [compiled, currentItem],
@@ -958,27 +1082,9 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     setPasteBusy(true);
     setPasteError(null);
     try {
-      const res = await api.craftImportText({ game, text: pasteDraft.trim() });
-      const [hydrated, nextP] = hydrateImportedCraftItem(compiled, res.item, createPrngState());
-      const base = compiled.baseById.get(hydrated.baseId);
-      if (base?.equipSlots[0]) setTargetEquipSlot(base.equipSlots[0]);
-      resetHistoryWithItem(
-        hydrated,
-        nextP,
-        `클립보드 반입 (${hydrated.name})`,
-        `Imported (${hydrated.name})`,
-      );
-      setStage("workbench");
+      await importCraftItemFromText(pasteDraft, "paste");
       setPasteModalOpen(false);
       setPasteDraft("");
-      if (res.warnings?.length) {
-        setBannerNotice({ kind: "warn", text: res.warnings[0] });
-      } else {
-        setBannerNotice({
-          kind: "info",
-          text: t("인게임 아이템을 작업대에 정확히 불러왔습니다.", "Imported item onto the crafting bench."),
-        });
-      }
     } catch (err) {
       setPasteError(formatApiError(err, isKo));
     } finally {
@@ -1098,15 +1204,28 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       </div>
     ) : null;
 
-  if (bundleLoading || (importingSlot && !currentItem)) {
+  const waitingDesktopHandoff = Boolean(
+    importingHandoff ||
+      (desktopHandoff &&
+        desktopHandoff.game === game &&
+        lastConsumedHandoffIdRef.current !== desktopHandoff.id),
+  );
+
+  if (bundleLoading || ((importingSlot || waitingDesktopHandoff) && !currentItem)) {
     return (
       <main className="craft-sim-page">
         <PobLoadMask
           variant="section"
           label={
-            importingSlot
-              ? t("장착 장비를 작업대로 불러오는 중…", "Loading equipped item onto bench…")
-              : t("인게임 크래프팅 규칙 팩을 불러오는 중…", "Loading crafting rules pack…")
+            waitingDesktopHandoff
+              ? t(
+                  "인게임 아이템을 작업대로 불러오는 중…",
+                  "Loading in-game item onto bench…",
+                  "ゲーム内アイテムを作業台に読み込み中…",
+                )
+              : importingSlot
+                ? t("장착 장비를 작업대로 불러오는 중…", "Loading equipped item onto bench…")
+                : t("인게임 크래프팅 규칙 팩을 불러오는 중…", "Loading crafting rules pack…")
           }
         />
       </main>
@@ -1138,6 +1257,62 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       : undefined;
     return (
       <>
+        {bannerNotice && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "10px 18px",
+              fontSize: 12.5,
+              borderBottom:
+                bannerNotice.kind === "error"
+                  ? "1px solid rgba(248, 113, 113, 0.42)"
+                  : "1px solid rgba(223, 190, 127, 0.3)",
+              background:
+                bannerNotice.kind === "error"
+                  ? "rgba(127, 29, 29, 0.38)"
+                  : "rgba(34, 28, 20, 0.85)",
+              color:
+                bannerNotice.kind === "error"
+                  ? "#fecaca"
+                  : bannerNotice.kind === "warn"
+                    ? "#fde68a"
+                    : "#a5f3fc",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <ShieldAlert size={15} />
+              <span>{bannerNotice.text}</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {pasteDraft.trim() && (
+                <button
+                  type="button"
+                  className="craft-sim-btn"
+                  onClick={() => {
+                    setPasteError(bannerNotice.kind === "error" ? bannerNotice.text : null);
+                    setPasteModalOpen(true);
+                  }}
+                >
+                  <ClipboardPaste size={13} />
+                  <span>{t("전달된 원문 확인", "Inspect Pasted Text")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="craft-sim-btn"
+                onClick={() => setBannerNotice(null)}
+                aria-label={t("안내 닫기", "Dismiss notice")}
+              >
+                <X size={13} />
+              </button>
+            </span>
+          </div>
+        )}
         <CraftBaseSelector
           game={game}
           lang={lang}

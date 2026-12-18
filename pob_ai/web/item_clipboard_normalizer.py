@@ -1489,6 +1489,170 @@ def _foreign_script(raw: str) -> str | None:
     return None
 
 
+def _log_class_rarities() -> dict[tuple[str, str], tuple[str, ...]]:
+    """로그 판정에 쓰는 ItemClasses.Name. 정규화기의 비공식 별칭은 제외한다."""
+    equipment = tuple(_RARITIES.values())
+    classes = {
+        "en": {
+            *(_CLASSES.get(t, t + "s") for t in _TYPES.values() if t != "Flask"),
+            *_SPECIAL_CLASSES.values(),
+            *(label for _, label, _ in _POE2_SUBCLASSES.values()),
+        },
+        "ko": (_TYPES.keys() - {"석궁", "함정 도구", "플라스크"})
+        | _POE2_SUBCLASSES.keys(),
+        "ja": set(
+            "指輪 アミュレット ベルト 鎧 靴 手袋 兜 盾 矢筒 弓 クロスボウ ワンド セプター "
+            "フォーカス スタッフ クォータースタッフ 短剣 鉤爪 スピア 片手斧 両手斧 片手剣 "
+            "両手剣 片手メイス 両手メイス ジュエル タリスマン チャーム フレイル バックラー "
+            "トラップ ライフフラスコ マナフラスコ タワーシールド クレストシールド タージ "
+            "超越の義手 超越の義足 釣り竿 コイン".split()
+        ),
+    }
+    result = {
+        (lang, name): equipment for lang, names in classes.items() for name in names
+    }
+    # 위 장비 표에 없는 클래스와 PoE 2 거래 검색용 클래스(_TradeClass.accepts).
+    rollable = ("Normal", "Magic", "Rare")
+    currency = ("Normal", "Currency")
+    uncut = (*currency, "Gem")
+    for en, ko, ja, rarities in (
+        ("Abyss Jewels", "심연 주얼", "アビスジュエル", equipment),
+        ("Rune Daggers", "룬 단검", "ルーンの短剣", equipment),
+        ("Thrusting One Hand Swords", "날카로운 한손 검", "刺突剣", equipment),
+        ("Warstaves", "전쟁지팡이", "ウォースタッフ", equipment),
+        ("Tinctures", "팅크", "チンキ", equipment),
+        ("Utility Flasks", "특수 플라스크", "ユーティリティフラスコ", equipment),
+        (
+            "Critical Utility Flasks",
+            "강력한 특수 플라스크",
+            "クリティカルユーティリティフラスコ",
+            equipment,
+        ),
+        ("Hybrid Flasks", "하이브리드 플라스크", "ハイブリッドフラスコ", equipment),
+        ("Waystones", "경로석", "ウェイストーン", rollable),
+        ("Relics", "유물", "レリック", rollable),
+        ("Tablet", "서판", "石板", rollable),
+        ("Skill Gems", "스킬 젬", "スキルジェム", ("Gem",)),
+        ("Support Gems", "보조 젬", "サポートジェム", ("Gem",)),
+        ("Uncut Skill Gems", "미가공 스킬 젬", "スキルジェムの原石", uncut),
+        ("Uncut Support Gems", "미가공 보조 젬", "サポートジェムの原石", uncut),
+        ("Uncut Spirit Gems", "미가공 정신력 젬", "スピリットジェムの原石", uncut),
+        ("Stackable Currency", "중첩 가능 화폐", "スタック可能カレンシー", currency),
+        ("Map Fragments", "지도 조각", "マップフラグメント", currency),
+        ("Augment", "증강물", "オーグメント", currency),
+        ("Breachstones", "균열석", "ブリーチストーン", currency),
+        ("Vault Keys", "금고실 열쇠", "聖廟の鍵", currency),
+        ("Expedition Logbook", "탐험 일지", "エクスペディションログブック", currency),
+        ("Omen", "징조", "お告げ", currency),
+        ("Trial Coins", "시련 주화", "試練のコイン", currency),
+        ("Pinnacle Keys", "최종 열쇠", "ピナクルキー", currency),
+        ("Inscribed Ultimatum", "새겨진 결전", "刻印されたアルティメイタム", currency),
+        ("Wombgifts", "생명의 결실", "母胎ギフト", currency),
+    ):
+        result["en", en] = result["ko", ko] = result["ja", ja] = rarities
+    return result
+
+
+_LOG_CLASS_RARITIES = _log_class_rarities()
+_LOG_RARITIES = {
+    "ko": {**_RARITIES, "젬": "Gem", "화폐": "Currency"},
+    "en": {r: r for r in (*_RARITIES.values(), "Gem", "Currency")},
+    "ja": {
+        **{_JA_LABELS["ItemDisplayString" + r]: r for r in _RARITIES.values()},
+        "ジェム": "Gem",
+        "カレンシー": "Currency",
+    },
+}
+_LOG_WARNING = {
+    "ko": "아이템 착용 불가. 아이템 효과 미적용",
+    "en": "You cannot use this item. Its stats will be ignored",
+    "ja": _JA_LABELS["ItemPopupCannotUseItem"],
+}
+_LOG_UNIDENTIFIED = {
+    "ko": "미확인",
+    "en": "Unidentified",
+    "ja": _JA_LABELS["ItemPopupUnidentified"],
+}
+_LOG_BODY_LABELS = {
+    "ko": ("아이템 레벨", "요구 사항", "레벨|힘|민첩|지능"),
+    "en": ("Item Level", "Requirements|Requires", "Level|Str|Dex|Int"),
+    "ja": (
+        _JA_LABELS["ItemDisplayStringItemLevel"],
+        _JA_LABELS["ItemRequirementsLabel"].rstrip("："),
+        "レベル|筋力|器用さ|知性",
+    ),
+}
+
+
+def _has_item_body(body: list[str], lang: str) -> bool:
+    if not body or any(
+        (label := _HEADER_LABEL.match(line))
+        and (
+            label[1].strip() in _HEADER_LANGUAGES
+            or _CLASS.fullmatch(line)
+            or _RARITY.fullmatch(line)
+        )
+        for line in body
+    ):
+        return False
+    if body[0] == "--------":
+        return len(body) > 1 and body[1] != "--------"
+
+    # 구분선 없이 바로 시작하는 본문은 실제 아이템 레벨·요구치만 근거로 삼는다.
+    level, requirements, stat = _LOG_BODY_LABELS[lang]
+    if re.fullmatch(rf"{level}\s*[:：]\s*(?:[1-9][0-9]?|100)", body[0]):
+        return True
+    match = re.fullmatch(rf"(?:{requirements})\s*[:：]\s*(.*)", body[0])
+    if not match:
+        return False
+    value = match[1] or (body[1] if len(body) > 1 else "")
+    field = rf"(?:{stat})\s*(?:[:：]\s*)?[0-9]{{1,4}}|[0-9]{{1,4}}\s*(?:{stat})"
+    return all(
+        re.fullmatch(field, _REQ_MARKERS.sub("", part.strip().removesuffix(" (unmet)")))
+        for part in re.split("[,、]", value)
+    )
+
+
+def is_official_item_clipboard(raw: str) -> bool:
+    """관리자 실패 로그용 단일 게임 아이템 복사 형식만 검사한다.
+
+    새 베이스·옵션의 해석 실패도 진단하도록 이름과 옵션은 번들 조회 없이 구조만 본다.
+    """
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    lang = _header_language(lines)
+    if not lang or lang not in _LOG_RARITIES:
+        return False
+
+    # 경고는 종류·희귀도 앞이나 이름 앞에 올 수 있고, 별도 구역일 수도 있다.
+    warning = _LOG_WARNING[lang]
+    for i, line in enumerate(lines[:4]):
+        if line in (warning, warning + ("。" if lang == "ja" else ".")):
+            start = 2 if i == 3 and lines[2] == "--------" else i
+            stop = i + 1
+            if stop < len(lines) and lines[stop] == "--------":
+                stop += 1
+            del lines[start:stop]
+            break
+    if len(lines) < 4:
+        return False
+    class_label, rarity_label = get_language_pack(lang).CLIPBOARD_HEADERS
+    item = re.fullmatch(rf"{class_label}\s*[:：]\s*(.+)", lines[0])
+    grade = re.fullmatch(rf"{rarity_label}\s*[:：]\s*(.+)", lines[1])
+    if not item or not grade or not (rarity := _LOG_RARITIES[lang].get(grade[1])):
+        return False
+    if rarity not in _LOG_CLASS_RARITIES.get((lang, item[1]), ()):
+        return False
+
+    named = rarity in ("Rare", "Unique") and _LOG_UNIDENTIFIED[lang] not in lines[3:]
+    body_start = 4 if named else 3
+    for name in lines[2:body_start]:
+        if not any(c.isalpha() for c in name) or not re.fullmatch(
+            r"""(?:[^\W_]|[ '"’・、,「」()-])+""", name
+        ):
+            return False
+    return _has_item_body(lines[body_start:], lang)
+
+
 def detect_clipboard_language(raw: str) -> str:
     """게임 클라이언트 언어: "en", "ko", "ja", "zh-tw", "ru" 또는 "unknown".
 
@@ -2926,9 +3090,9 @@ class ItemClipboardNormalizer:
         return item
 
     def normalize_trade_with_diagnostics(
-        self, game: GameId, raw: str
+        self, game: GameId, raw: str, *, unresolved_lines: list[str] | None = None
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Parse once. Failure diagnostics must never contain clipboard text."""
+        """Keep failed lines separate from the text-free diagnostics for log admission."""
         raw = _PRICE_SECTION.sub("", raw)
         if not raw.strip():
             return None, {
@@ -2942,6 +3106,8 @@ class ItemClipboardNormalizer:
         item = _KoreanItem(self._catalog(game), raw.splitlines(), trade=True)
         result = item.parse()
         if len(item.bases) != 1 or (item.rarity == "Unique" and not item.unique_name):
+            if unresolved_lines is not None:
+                unresolved_lines.extend(result["unresolvedLines"])
             lang = detect_clipboard_language(raw)
             if lang not in ("en", "ko", "unknown"):
                 reason = "unsupported_language"

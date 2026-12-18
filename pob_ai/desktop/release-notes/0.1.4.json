@@ -1,0 +1,5 @@
+{
+  "ko": "인게임 아이템을 바로 복사해 PoE 2 크래프팅 매니저(/craft)로 연동하는 기능을 추가했습니다. 인게임에서 전용 단축키(기본 Ctrl+Alt+D, 설정에서 변경 가능)를 누르거나 Ctrl+D 오버레이 팝업의 '크래프팅 매니저에서 제작' 버튼을 클릭하면 현재 열린 빌드를 유지한 채 해당 아이템이 작업대에 자동으로 불러와집니다. 시스템 트레이에도 '크래프팅 매니저 열기' 메뉴가 추가되었습니다.",
+  "en": "Added direct in-game item handoff to the PoE 2 Crafting Manager (/craft). Press the dedicated hotkey (default Ctrl+Alt+D, customizable in Settings) over an item in-game or click 'Simulate in Crafting Manager' in the Ctrl+D overlay to open /craft with the item automatically loaded while keeping your active build intact. Also added an 'Open Crafting Manager' tray menu shortcut.",
+  "ja": "ゲーム内のアイテムをコピーして PoE 2 クラフトマネージャー（/craft）へ直接連携する機能を追加しました。専用ホットキー（初期値 Ctrl+Alt+D、設定から変更可能）または Ctrl+D オーバーレイのボタンから、開いているビルドを保持したまま該当アイテムを作業台に自動で読み込めます。システムトレイにもクラフトマネージャー起動メニューを追加しました。"
+}

@@ -744,6 +744,9 @@ class UsageMetrics:
                             session_id=meta.get("session_id") or inferred_sid,
                             message=message,
                             detail=detail if isinstance(detail, dict) else None,
+                            item_clipboard=meta.get("item_clipboard")
+                            if unhandled_exc is None
+                            else None,
                         )
                     except (sqlite3.Error, OSError, ValueError):
                         _LOG.exception("Could not persist web error log")

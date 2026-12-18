@@ -76,6 +76,7 @@ from .admin_craft_usage import CRAFT_COUNT_MAX, CRAFT_EVENTS, CRAFT_GAMES
 from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
 from .admin_error_logs import (
     EmptyWeaponSwapTracker,
+    attach_item_clipboard,
     detect_import_anomalies,
     main_hand_slot_for_weapon_set,
     resolve_calculation_weapon_set,
@@ -579,8 +580,7 @@ def _item_slot_log_detail(slot: str | None) -> dict[str, str]:
 def _normalization_log_detail(
     normalization: dict[str, Any], *, slot: str | None = None
 ) -> dict[str, Any]:
-    # 헤더가 빠지면 미해석 줄에 클립보드 전체와 Unique ID까지 포함될 수 있다.
-    # 줄별 원문은 요청자에게만 반환하고, 오버레이는 슬롯도 기록하지 않는다.
+    # 미해석 줄은 attach_item_clipboard에서 별도로 검증한다. 오버레이는 슬롯을 기록하지 않는다.
     detail = {
         "detectedLang": normalization["detectedLang"],
         "status": normalization["status"],
@@ -980,6 +980,8 @@ def _exception_error_response(
     session_id: str | None = None,
     detail: dict[str, Any] | None = None,
     delegated: bool = False,
+    original_raw: str | None = None,
+    normalization: dict[str, Any] | None = None,
 ) -> JSONResponse:
     if _is_worker_capacity_error(exc):
         return _server_busy_response(
@@ -1052,6 +1054,8 @@ def _exception_error_response(
         feature=feature,
         session_id=session_id,
         detail=detail,
+        original_raw=original_raw,
+        normalization=normalization,
     )
     return _error_response(
         message,
@@ -1074,6 +1078,8 @@ def _set_error_log(
     feature: str | None = None,
     session_id: str | None = None,
     detail: dict[str, Any] | None = None,
+    original_raw: str | None = None,
+    normalization: dict[str, Any] | None = None,
 ) -> None:
     """UsageMetrics 미들웨어가 에러 로그를 구조화해 저장할 수 있도록 요청 상태에 메타를 남긴다."""
     meta: dict[str, Any] = {"code": code, "message": message}
@@ -1089,6 +1095,17 @@ def _set_error_log(
         meta["session_id"] = session_id
     if detail is not None:
         meta["detail"] = detail
+    if original_raw is not None and code in {
+        "item_normalization_blocked",
+        "invalid_item_base",
+        "invalid_slot",
+        "invalid_item",
+        "unsupported_modifier",
+        "equip_failed",
+        "engine_internal_error",
+        "unsupported_craft_item",
+    }:
+        attach_item_clipboard(meta, original_raw, normalization)
     request.state.error_log = meta
 
 
@@ -1370,6 +1387,19 @@ def create_app(
     def _build_limit_response(exc: UserBuildLimitExceeded) -> JSONResponse:
         return _error_response(str(exc), 409, code="user_build_limit_reached")
 
+    async def expire_item_clipboards(stop: asyncio.Event) -> None:
+        while True:
+            try:
+                delay = await asyncio.to_thread(analytics.expire_item_clipboards)
+            except (sqlite3.Error, OSError):
+                _LOG.exception("Could not expire item error excerpts")
+                delay = 60
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+                return
+            except asyncio.TimeoutError:
+                continue
+
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         # asyncio.to_thread 기본 스레드풀(8코어=12스레드)이 20+ 워커 동시 처리의 병목이 되지 않도록 확장
@@ -1418,7 +1448,13 @@ def create_app(
                 war_service.start(
                     immediate=enable_war_poller is True or war_fetcher is not None
                 )
-            yield
+            stop_expiry = asyncio.Event()
+            expiry = asyncio.create_task(expire_item_clipboards(stop_expiry))
+            try:
+                yield
+            finally:
+                stop_expiry.set()
+                await expiry
 
     def health(_request: Request) -> JSONResponse:
         rec_cap = jobs.capacity()
@@ -1743,6 +1779,17 @@ def create_app(
                 str(exc.detail), exc.status_code, code="invalid_json_body"
             )
         except CraftImportError as exc:
+            if not sid:
+                _set_error_log(
+                    request,
+                    category="item_error",
+                    level="warn",
+                    code="unsupported_craft_item",
+                    message="제작할 아이템을 불러올 수 없습니다",
+                    game=game,
+                    feature="craft_import",
+                    original_raw=body["text"],
+                )
             return _error_response(str(exc), 422, code="unsupported_craft_item")
         except WebInputError as exc:
             return _error_response(str(exc), code="invalid_argument")
@@ -3515,6 +3562,11 @@ def create_app(
                 overlay.revalidate(grant)
             normalization = clipboard.normalize(session.game, spec.raw)
             rune_lines = normalization.pop("runeLines", ())
+            feature = (
+                "overlay_compare"
+                if grant
+                else ("item_compare_slots" if multiple else "item_compare")
+            )
             if blocked := _normalization_error(normalization):
                 _set_error_log(
                     request,
@@ -3523,34 +3575,51 @@ def create_app(
                     code="item_normalization_blocked",
                     message="해석할 수 없는 아이템 정보가 있습니다",
                     game=session.game,
-                    feature="overlay_compare"
-                    if grant
-                    else ("item_compare_slots" if multiple else "item_compare"),
+                    feature=feature,
                     session_id=None if grant else sid,
+                    original_raw=spec.raw,
+                    normalization=normalization,
                     detail=_normalization_log_detail(
                         normalization,
                         slot=spec.slots[0] if not grant and spec.slots else None,
                     ),
                 )
                 return blocked
-            request.state.usage_event = (
-                "overlay_compare"
-                if grant
-                else ("item_compare_slots" if multiple else "item_compare"),
-                session.game,
-            )
+            request.state.usage_event = (feature, session.game)
             normalized = normalization["normalizedRaw"]
-            if multiple:
-                result = sessions.compare_item_slots(
-                    session,
-                    normalized,
-                    expected_revision=spec.expected_revision,
-                    slots=spec.slots,
-                    max_slots=spec.max_slots,
-                    no_input_cache=spec.no_input_cache,
-                    rune_lines=rune_lines,
-                    revalidate=partial(overlay.revalidate, grant) if grant else None,
+            try:
+                if multiple:
+                    result = sessions.compare_item_slots(
+                        session,
+                        normalized,
+                        expected_revision=spec.expected_revision,
+                        slots=spec.slots,
+                        max_slots=spec.max_slots,
+                        no_input_cache=spec.no_input_cache,
+                        rune_lines=rune_lines,
+                        revalidate=partial(overlay.revalidate, grant) if grant else None,
+                    )
+                else:
+                    result = sessions.compare_item(
+                        session,
+                        normalized,
+                        spec.slots[0] if spec.slots else None,
+                        no_input_cache=True,
+                        rune_lines=rune_lines,
+                    )
+            except (EngineError, WebInputError) as exc:
+                # 세션 접근이 확인된 뒤의 비교 오류에만 원본 아이템을 연결한다.
+                return _exception_error_response(
+                    exc,
+                    request=request,
+                    feature=feature,
+                    game=session.game,
+                    session_id=None if grant else sid,
+                    delegated=grant is not None,
+                    original_raw=spec.raw,
+                    normalization=normalization,
                 )
+            if multiple:
                 if grant:
                     overlay.revalidate(grant)
                 _mark_unsupported_lines(
@@ -3558,13 +3627,6 @@ def create_app(
                 )
                 result["normalization"] = normalization
             else:
-                result = sessions.compare_item(
-                    session,
-                    normalized,
-                    spec.slots[0] if spec.slots else None,
-                    no_input_cache=True,
-                    rune_lines=rune_lines,
-                )
                 _mark_unsupported_lines(
                     normalization, result["item"]["unsupportedLines"]
                 )
@@ -3696,6 +3758,8 @@ def create_app(
     async def equip_item_ep(request: Request) -> JSONResponse:
         session: WebSession | None = None
         slot: str | None = None
+        original_raw: str | None = None
+        normalization: dict[str, Any] | None = None
         is_craft = False
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
@@ -3749,6 +3813,7 @@ def create_app(
             rune_lines: Sequence[str] = ()
             if isinstance(submitted_raw, str):
                 _validate_item_text(submitted_raw)
+                original_raw = submitted_raw
                 normalization = await asyncio.to_thread(
                     clipboard.normalize, session.game, submitted_raw
                 )
@@ -3764,6 +3829,8 @@ def create_app(
                         feature="item_equip",
                         session_id=session.session_id,
                         detail=_normalization_log_detail(normalization, slot=slot),
+                        original_raw=original_raw,
+                        normalization=normalization,
                     )
                     return blocked
                 submitted_raw = normalization["normalizedRaw"]
@@ -3837,6 +3904,8 @@ def create_app(
                 game=session.game if session is not None else None,
                 feature="item_equip",
                 session_id=request.path_params.get("sid"),
+                original_raw=original_raw,
+                normalization=normalization,
                 detail=_item_slot_log_detail(slot)
                 if isinstance(exc, EngineCommandError)
                 and exc.code in {"invalid_slot", "invalid_item"}

@@ -8,6 +8,7 @@ use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 pub const DEFAULT_HOTKEY_TEXT: &str = "Ctrl+D";
 pub const DEFAULT_TOGGLE_HOTKEY_TEXT: &str = "Ctrl+Shift+P";
 pub const DEFAULT_PASSIVE_HUD_HOTKEY_TEXT: &str = "Ctrl+Shift+T";
+pub const DEFAULT_CRAFT_HOTKEY_TEXT: &str = "Ctrl+Alt+D";
 
 fn parse_key_token(token: &str) -> Result<(Code, &'static str, bool), String> {
     let upper = token.trim().to_ascii_uppercase();
@@ -609,8 +610,8 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
     }
 
     fn send_copy_combo(target: HWND, with_alt: bool) -> bool {
-        // 1) 충돌 수식키(Shift/Win, 또는 Ctrl+C 폴백 시 Alt) 해제
-        let mut release_seq: Vec<INPUT> = Vec::with_capacity(6);
+        // 1) 충돌 수식키(Shift/Win, 또는 Ctrl+C 폴백 시 Alt)와 잔여 C 키 해제
+        let mut release_seq: Vec<INPUT> = Vec::with_capacity(7);
         if is_down(VK_LSHIFT) {
             release_seq.push(key_event(VK_LSHIFT, true));
         }
@@ -630,6 +631,10 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
             if is_down(VK_RMENU) {
                 release_seq.push(key_event(VK_RMENU, true));
             }
+        }
+        // 사용자가 C를 포함한 커스텀 단축키를 설정한 경우에도 새 C 입력이 씹히지 않도록 먼저 해제한다.
+        if is_down(VK_C) {
+            release_seq.push(key_event(VK_C, true));
         }
         if !release_seq.is_empty() {
             if !send_inputs(&release_seq) {
@@ -741,14 +746,20 @@ mod tests {
         let search = parse_hotkey_string(DEFAULT_HOTKEY_TEXT).unwrap();
         let toggle = parse_hotkey_string(DEFAULT_TOGGLE_HOTKEY_TEXT).unwrap();
         let tree = parse_hotkey_string(DEFAULT_PASSIVE_HUD_HOTKEY_TEXT).unwrap();
+        let craft = parse_hotkey_string(DEFAULT_CRAFT_HOTKEY_TEXT).unwrap();
         assert_eq!(search.1, "Ctrl+D");
         assert_eq!(toggle.1, "Ctrl+Shift+P");
         assert_eq!(tree.1, "Ctrl+Shift+T");
+        assert_eq!(craft.1, "Ctrl+Alt+D");
         assert_ne!(search.0, toggle.0);
         assert_ne!(tree.0, search.0);
         assert_ne!(tree.0, toggle.0);
+        assert_ne!(craft.0, search.0);
+        assert_ne!(craft.0, toggle.0);
+        assert_ne!(craft.0, tree.0);
         assert_eq!(tree, parse_hotkey_string("Shift + Control + KeyT").unwrap());
         assert_eq!(toggle, parse_hotkey_string("Shift + Control + KeyP").unwrap());
+        assert_eq!(craft, parse_hotkey_string("Alt + Control + KeyD").unwrap());
         assert!(parse_hotkey_string("Ctrl+F8").is_ok());
         for input in [
             "D", "Ctrl+C", "Ctrl+Alt+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Alt+F4",

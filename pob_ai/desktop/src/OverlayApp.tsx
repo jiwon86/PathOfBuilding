@@ -59,6 +59,7 @@ import type {
   CraftUpsideCompareRequest,
 } from "../../web/ui/src/overlay/craftUpside";
 import {
+  DEFAULT_CRAFT_HOTKEY,
   DEFAULT_PASSIVE_HUD_HOTKEY,
   DEFAULT_PRICE_HOTKEY,
   DEFAULT_TOGGLE_APP_HOTKEY,
@@ -103,9 +104,11 @@ interface OverlayConnectionState {
   hotkey: string;
   toggleAppHotkey?: string;
   passiveHudHotkey?: string;
+  craftHotkey?: string;
   hotkeyConflict?: string | null;
   toggleAppHotkeyConflict?: string | null;
   passiveHudHotkeyConflict?: string | null;
+  craftHotkeyConflict?: string | null;
   passiveHudVisible?: boolean;
   passiveHudClickThrough?: boolean;
   runningGame?: GameId | null;
@@ -307,6 +310,7 @@ export const OverlayApp: React.FC = () => {
     hotkey: DEFAULT_PRICE_HOTKEY,
     toggleAppHotkey: DEFAULT_TOGGLE_APP_HOTKEY,
     passiveHudHotkey: DEFAULT_PASSIVE_HUD_HOTKEY,
+    craftHotkey: DEFAULT_CRAFT_HOTKEY,
     settings: DEFAULT_APP_SETTINGS,
     paired: false,
     builds: [],
@@ -344,6 +348,7 @@ export const OverlayApp: React.FC = () => {
   const [economyState, setEconomyState] = useState<EconomyCardState | null>(null);
   const [slotState, setSlotState] = useState<SlotComparisonCardState | null>(null);
   const [busyCompare, setBusyCompare] = useState(false);
+  const [craftManagerBusy, setCraftManagerBusy] = useState(false);
   // 캡처 시점의 사전 캐시 DB 어픽스 인덱스 스냅샷(뒤늦은 로드로 초기 필터 덮어쓰기·2회 자동 검색 방지)
   const [capturedAffixIndex, setCapturedAffixIndex] = useState<OverlayAffixIndex | null>(null);
 
@@ -857,6 +862,16 @@ export const OverlayApp: React.FC = () => {
     [applyConnState],
   );
 
+  const handleSaveCraftHotkey = useCallback(
+    async (hotkeyStr: string) => {
+      const next = await invoke<OverlayConnectionState>("overlay_set_craft_hotkey", {
+        hotkey: hotkeyStr,
+      });
+      applyConnState(next);
+    },
+    [applyConnState],
+  );
+
   const handleTogglePassiveHud = useCallback(async () => {
     try {
       await invoke("overlay_toggle_passive_hud");
@@ -1046,6 +1061,32 @@ export const OverlayApp: React.FC = () => {
   );
 
   const equippable = Boolean(parsed && !isNonEquippable(parsed));
+  // PoE 2 일반·마법·희귀 감정된 장비만 오버레이에서 크래프팅 매니저(/craft) 바로 열기 버튼을 노출한다.
+  const canOpenCraft = Boolean(
+    parsed &&
+      rawText &&
+      effectiveGame === "poe2" &&
+      (parsed.rarity === "normal" || parsed.rarity === "magic" || parsed.rarity === "rare") &&
+      !parsed.unidentified &&
+      !isNonEquippable(parsed) &&
+      parsed.category !== "coin",
+  );
+
+  const handleOpenCraftManager = useCallback(async () => {
+    if (!canOpenCraft || !rawText || craftManagerBusy) return;
+    setCraftManagerBusy(true);
+    setCaptureNotice(null);
+    try {
+      await invoke("overlay_open_craft_item", {
+        raw: rawText,
+        game: effectiveGame,
+      });
+    } catch (err) {
+      setCaptureNotice(String(err));
+    } finally {
+      setCraftManagerBusy(false);
+    }
+  }, [canOpenCraft, rawText, craftManagerBusy, effectiveGame]);
   const activeSlotEntry = useMemo(() => {
     const entries = slotState?.data?.results ?? [];
     if (entries.length === 0) return null;
@@ -1064,13 +1105,17 @@ export const OverlayApp: React.FC = () => {
   const slotLabel = (slot: string) => equipmentSlotLabel(slot, lang);
   const toggleAppHotkey = conn.toggleAppHotkey || DEFAULT_TOGGLE_APP_HOTKEY;
   const passiveHudHotkey = conn.passiveHudHotkey || DEFAULT_PASSIVE_HUD_HOTKEY;
+  const craftHotkey = conn.craftHotkey || DEFAULT_CRAFT_HOTKEY;
   const appSettings: OverlayAppSettings = {
     ...DEFAULT_APP_SETTINGS,
     ...(conn.settings ?? {}),
     lang,
   };
   const hasHotkeyConflict = Boolean(
-    conn.hotkeyConflict || conn.toggleAppHotkeyConflict || conn.passiveHudHotkeyConflict,
+    conn.hotkeyConflict ||
+      conn.toggleAppHotkeyConflict ||
+      conn.passiveHudHotkeyConflict ||
+      conn.craftHotkeyConflict,
   );
 
   return (
@@ -1347,6 +1392,12 @@ export const OverlayApp: React.FC = () => {
                   {conn.passiveHudHotkeyConflict}
                 </div>
               )}
+              {conn.craftHotkeyConflict && (
+                <div>
+                  • {t("인게임 크래프팅 바로 열기", "Instant Craft Hotkey", "インゲームクラフト即時起動")} (
+                  {craftHotkey}): {conn.craftHotkeyConflict}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1528,6 +1579,8 @@ export const OverlayApp: React.FC = () => {
               onLiveTradeSearch={handleLiveTradeSearch}
               onLoadCraftCandidates={handleLoadCraftCandidates}
               onCompareCraftCandidate={handleCompareCraftCandidate}
+              onOpenCraftManager={canOpenCraft ? () => void handleOpenCraftManager() : undefined}
+              craftManagerBusy={craftManagerBusy}
             />
           ) : (
             <div className="hud-compare-view">
@@ -1787,9 +1840,9 @@ export const OverlayApp: React.FC = () => {
       <footer className="hud-foot">
         <span>
           {t(
-            `${conn.hotkey} 시세 · ${passiveHudHotkey} 패시브 HUD · ${toggleAppHotkey} 창 토글 · Esc 숨기기`,
-            `${conn.hotkey} price · ${passiveHudHotkey} passive HUD · ${toggleAppHotkey} app · Esc hide`,
-            `${conn.hotkey} 相場 · ${passiveHudHotkey} パッシブHUD · ${toggleAppHotkey} ウィンドウ · Esc 非表示`,
+            `${conn.hotkey} 시세 · ${craftHotkey} 크래프팅 · ${passiveHudHotkey} 패시브 HUD · ${toggleAppHotkey} 창 토글 · Esc 숨기기`,
+            `${conn.hotkey} price · ${craftHotkey} craft · ${passiveHudHotkey} passive HUD · ${toggleAppHotkey} app · Esc hide`,
+            `${conn.hotkey} 相場 · ${craftHotkey} クラフト · ${passiveHudHotkey} パッシブHUD · ${toggleAppHotkey} ウィンドウ · Esc 非表示`,
           )}
         </span>
         <span>
@@ -1806,9 +1859,11 @@ export const OverlayApp: React.FC = () => {
         priceHotkey={conn.hotkey}
         toggleAppHotkey={toggleAppHotkey}
         passiveHudHotkey={passiveHudHotkey}
+        craftHotkey={craftHotkey}
         priceHotkeyConflict={conn.hotkeyConflict}
         toggleAppHotkeyConflict={conn.toggleAppHotkeyConflict}
         passiveHudHotkeyConflict={conn.passiveHudHotkeyConflict}
+        craftHotkeyConflict={conn.craftHotkeyConflict}
         isElevated={Boolean(conn.isElevated)}
         needsAdminForGame={Boolean(conn.needsAdminForGame)}
         restartingAdmin={restartingAdmin}
@@ -1820,6 +1875,7 @@ export const OverlayApp: React.FC = () => {
         onSavePriceHotkey={handleSavePriceHotkey}
         onSaveToggleAppHotkey={handleSaveToggleAppHotkey}
         onSavePassiveHudHotkey={handleSavePassiveHudHotkey}
+        onSaveCraftHotkey={handleSaveCraftHotkey}
         onUpdateSettings={handleUpdateSettings}
         onOpenMainApp={handleOpenMainApp}
         onRestartAsAdmin={handleRestartAsAdmin}

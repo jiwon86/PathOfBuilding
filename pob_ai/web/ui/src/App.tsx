@@ -99,6 +99,13 @@ import sinPortraitSmUrl from "./assets/sprites/sin/portrait-sm.webp";
 import { translatePobWarning } from "./validationI18n";
 import { isWarPath } from "./war/route";
 import { craftPath, isCraftPath } from "./craft/route";
+import {
+  POB_DESKTOP_CRAFT_HANDOFF_EVENT,
+  POB_DESKTOP_CRAFT_HANDOFF_KEY,
+  consumePendingDesktopCraftHandoff,
+  parseDesktopCraftHandoff,
+  type DesktopCraftHandoffPayload,
+} from "./craft/desktopHandoff";
 import type {
   AccountBuildEntry,
   AuthStatus,
@@ -290,6 +297,32 @@ export const App: React.FC = () => {
       reportPageview(window.location.pathname);
     }
   }, [overlayPairRoute]);
+
+  // 관리자(/admin) 또는 페어링(/overlay/pair) 단독 화면에서 데스크톱 크래프팅 handoff가 도착하면 MainApp으로 전환해 수신한다.
+  useEffect(() => {
+    if (!adminRoute && !overlayPairRoute) return;
+    const readHostPayload = () =>
+      parseDesktopCraftHandoff(
+        (window as unknown as Record<string, unknown>)[POB_DESKTOP_CRAFT_HANDOFF_KEY],
+      );
+    const activateMain = (payload: DesktopCraftHandoffPayload) => {
+      (window as unknown as Record<string, unknown>)[POB_DESKTOP_CRAFT_HANDOFF_KEY] = payload;
+      setAdminRoute(false);
+      setOverlayPairRoute(false);
+    };
+    const buffered = readHostPayload();
+    if (buffered) {
+      activateMain(buffered);
+      return;
+    }
+    const onHandoff = (ev: Event) => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      const payload = parseDesktopCraftHandoff(detail) ?? readHostPayload();
+      if (payload) activateMain(payload);
+    };
+    window.addEventListener(POB_DESKTOP_CRAFT_HANDOFF_EVENT, onHandoff);
+    return () => window.removeEventListener(POB_DESKTOP_CRAFT_HANDOFF_EVENT, onHandoff);
+  }, [adminRoute, overlayPairRoute]);
 
   if (overlayPairRoute) {
     return (
@@ -514,6 +547,9 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   const [sinOverlay, setSinOverlay] = useState<SinTreeOverlay | null>(null);
   // 패시브 트리 주얼 소켓 클릭 시 장비 탭에서 바로 열 슬롯 이름
   const [pendingItemSlot, setPendingItemSlot] = useState<string | null>(null);
+  // 데스크톱 앱에서 전달된 인게임 아이템 크래프팅 handoff 1회성 상태
+  const [pendingCraftHandoff, setPendingCraftHandoff] =
+    useState<DesktopCraftHandoffPayload | null>(null);
   // PoE2 무기 세트 할당 모드 (0=공용 일반, 1=무기 세트 I, 2=무기 세트 II) — 탭 전환에도 유지
   const [allocMode, setAllocMode] = useState<WeaponSetAllocMode>(0);
   const sseRef = useRef<EventSource | null>(null);
@@ -2336,6 +2372,42 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     setRestoringKind(null);
     setAddress(path);
   };
+  const navigateDbRef = useRef(navigateDb);
+  navigateDbRef.current = navigateDb;
+
+  // 데스크톱 앱(Tauri main 창)에서 전달하는 인게임 아이템 크래프팅 handoff 수신 (콜드·웜 스타트 모두 대응)
+  useEffect(() => {
+    const acceptHandoff = (payload: DesktopCraftHandoffPayload | null) => {
+      if (!payload) return;
+      setPendingCraftHandoff(payload);
+      const target = craftPath({ game: payload.game });
+      const pathname = window.location.pathname;
+      const currentLocation = pathname + window.location.search;
+      const params = new URLSearchParams(window.location.search);
+      const needsRouteSync =
+        !isCraftPath(pathname) ||
+        params.has("slot") ||
+        params.has("base") ||
+        currentLocation !== target;
+      if (needsRouteSync) {
+        navigateDbRef.current(target, isCraftPath(pathname));
+      }
+    };
+
+    // 1) 콜드 스타트 대응: 리액트 마운트 전에 도착한 전역 버퍼를 1회성으로 소비한다.
+    acceptHandoff(consumePendingDesktopCraftHandoff());
+
+    // 2) 웜 스타트 대응: 커스텀 이벤트 수신 시 전역 버퍼도 즉시 삭제해 중복 소비를 차단한다.
+    const onDesktopCraftHandoff = (ev: Event) => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      const buffered = consumePendingDesktopCraftHandoff();
+      acceptHandoff(parseDesktopCraftHandoff(detail) ?? buffered);
+    };
+
+    window.addEventListener(POB_DESKTOP_CRAFT_HANDOFF_EVENT, onDesktopCraftHandoff);
+    return () =>
+      window.removeEventListener(POB_DESKTOP_CRAFT_HANDOFF_EVENT, onDesktopCraftHandoff);
+  }, []);
   const changeLocation = () => {
     const path = location.pathname + location.search;
     setAddress(path);
@@ -3314,6 +3386,10 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
               address={address}
               activeBuild={state}
               onNavigate={navigateDb}
+              desktopHandoff={pendingCraftHandoff}
+              onConsumeDesktopHandoff={(id) =>
+                setPendingCraftHandoff((prev) => (prev?.id === id ? null : prev))
+              }
               onReturnToBuild={
                 state
                   ? () => {

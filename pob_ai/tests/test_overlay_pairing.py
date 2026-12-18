@@ -236,7 +236,7 @@ def test_trade_normalization_rejects_bad_input(client: TestClient) -> None:
     assert "private text" not in unresolved.text
 
 
-def test_unresolved_trade_logs_only_safe_diagnostics(
+def test_unresolved_trade_with_unofficial_header_logs_only_diagnostics(
     client: TestClient, tmp_path: Path
 ) -> None:
     private = "PRIVATE-CLIPBOARD-123"
@@ -244,7 +244,7 @@ def test_unresolved_trade_logs_only_safe_diagnostics(
         _TRADE,
         json={
             "game": "poe2",
-            "raw": f"아이템 종류: 반지\n희귀도: 희귀\n{private}\n{private}\n힘 +7(5-10)",
+            "raw": f"아이템 종류: 반지\n희귀도: 희귀\n{private}\n{private}\n--------\n힘 +7(5-10)",
         },
     )
     assert response.status_code == 422
@@ -254,6 +254,8 @@ def test_unresolved_trade_logs_only_safe_diagnostics(
     assert private not in response.text and private not in json.dumps(records)
     row = records[0]
     assert row["code"] == "item_unresolved" and row["statusCode"] == 422
+    assert row["category"] == "item_error" and row["sessionId"] is None
+    assert row["itemClipboard"] is None
     assert row["game"] == "poe2" and row["feature"] == "overlay_price_check"
     assert row["detail"] == {
         "reason": "base_unrecognized",
@@ -263,6 +265,29 @@ def test_unresolved_trade_logs_only_safe_diagnostics(
         "unresolvedCount": 1,
         "release": NORMALIZER_RELEASE,
     }
+
+
+def test_unresolved_trade_with_official_header_logs_sanitized_item(
+    client: TestClient, tmp_path: Path
+) -> None:
+    item = (
+        "아이템 종류: 반지\n아이템 희귀도: 희귀\n죽음의 매듭\n미지의 반지\n"
+        "--------\n힘 +7(5-10)"
+    )
+    raw = item + "\nUnique ID: abc1234\nNote: PRIVATE-NOTE"
+    response = client.post(_TRADE, json={"game": "poe2", "raw": raw})
+    assert response.status_code == 422
+    assert response.json() == {
+        "code": "item_unresolved",
+        "error": "아이템을 식별할 수 없습니다",
+    }
+    (row,) = AnalyticsStore(tmp_path).query_error_logs()["items"]
+    assert row["category"] == "item_error" and row["code"] == "item_unresolved"
+    assert row["feature"] == "overlay_price_check" and row["sessionId"] is None
+    assert row["itemClipboard"] == item
+    assert row["detail"]["unresolvedLines"] == ["미지의 반지"]
+    assert row["detail"]["unresolvedCount"] == 3
+    assert "abc1234" not in str(row) and "PRIVATE-NOTE" not in str(row)
 
 
 def test_trade_normalization_unavailable_dictionary(tmp_path: Path) -> None:

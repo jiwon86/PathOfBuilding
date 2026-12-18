@@ -1067,6 +1067,28 @@
   background: linear-gradient(180deg, rgba(214, 178, 112, 0.34) 0%, rgba(160, 124, 62, 0.28) 100%);
 }
 
+.ov-btn.ov-btn-craft {
+  height: 33px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-color: rgba(110, 189, 142, 0.52);
+  background: linear-gradient(180deg, rgba(46, 110, 78, 0.26) 0%, rgba(28, 72, 50, 0.22) 100%);
+  color: #d6f5e3;
+  font-weight: 600;
+}
+
+.ov-btn.ov-btn-craft:hover:not(:disabled) {
+  border-color: rgba(138, 224, 173, 0.78);
+  background: linear-gradient(180deg, rgba(58, 134, 96, 0.34) 0%, rgba(36, 90, 62, 0.28) 100%);
+}
+
+.ov-btn.ov-btn-craft:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
 .ov-action-hint {
   font-size: 11px;
   color: #8f877b;

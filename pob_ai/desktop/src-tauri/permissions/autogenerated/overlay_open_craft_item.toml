@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-open-craft-item"
+description = "Enables the overlay_open_craft_item command without any pre-configured scope."
+commands.allow = ["overlay_open_craft_item"]
+
+[[permission]]
+identifier = "deny-overlay-open-craft-item"
+description = "Denies the overlay_open_craft_item command without any pre-configured scope."
+commands.deny = ["overlay_open_craft_item"]

@@ -15,6 +15,8 @@ import {
 } from "../src/desktopApp.ts";
 import { classifyPageviewBucket, reportPageview } from "../src/utils/pageMetrics.ts";
 import {
+  CRAFT_HOTKEY_PRESETS,
+  DEFAULT_CRAFT_HOTKEY,
   DEFAULT_PASSIVE_HUD_HOTKEY,
   DEFAULT_PRICE_HOTKEY,
   DEFAULT_TOGGLE_APP_HOTKEY,
@@ -35,30 +37,41 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_ROOT = path.resolve(__dirname, "..");
 const DESKTOP_ROOT = path.resolve(__dirname, "../../../desktop");
 
-test("기본 데스크톱 단축키(시세 확인·POB AGENT 토글·패시브 HUD)는 서로 다르고 PoE/OS 예약키와 충돌하지 않는다", () => {
+test("기본 데스크톱 단축키(시세 확인·크래프팅 바로 열기·POB AGENT 토글·패시브 HUD)는 서로 다르고 PoE/OS 예약키와 충돌하지 않는다", () => {
   assert.equal(DEFAULT_PRICE_HOTKEY, "Ctrl+D");
   assert.equal(DEFAULT_TOGGLE_APP_HOTKEY, "Ctrl+Shift+P");
   assert.equal(DEFAULT_PASSIVE_HUD_HOTKEY, "Ctrl+Shift+T");
-  assert.equal(
-    new Set([DEFAULT_PRICE_HOTKEY, DEFAULT_TOGGLE_APP_HOTKEY, DEFAULT_PASSIVE_HUD_HOTKEY]).size,
-    3,
-  );
-  assert.equal(
-    validateOverlayHotkey(DEFAULT_PRICE_HOTKEY, [DEFAULT_TOGGLE_APP_HOTKEY, DEFAULT_PASSIVE_HUD_HOTKEY], true),
-    null,
-  );
-  assert.equal(
-    validateOverlayHotkey(DEFAULT_TOGGLE_APP_HOTKEY, [DEFAULT_PRICE_HOTKEY, DEFAULT_PASSIVE_HUD_HOTKEY], true),
-    null,
-  );
-  assert.equal(
-    validateOverlayHotkey(DEFAULT_PASSIVE_HUD_HOTKEY, [DEFAULT_PRICE_HOTKEY, DEFAULT_TOGGLE_APP_HOTKEY], true),
-    null,
-  );
+  assert.equal(DEFAULT_CRAFT_HOTKEY, "Ctrl+Alt+D");
+  const allDefaults = [
+    DEFAULT_PRICE_HOTKEY,
+    DEFAULT_TOGGLE_APP_HOTKEY,
+    DEFAULT_PASSIVE_HUD_HOTKEY,
+    DEFAULT_CRAFT_HOTKEY,
+  ];
+  assert.equal(new Set(allDefaults).size, 4);
+  for (let i = 0; i < allDefaults.length; i += 1) {
+    const others = allDefaults.filter((_, idx) => idx !== i);
+    assert.equal(
+      validateOverlayHotkey(allDefaults[i], others, true),
+      null,
+      `기본 단축키 '${allDefaults[i]}'는 나머지 기본 단축키와 충돌하지 않아야 한다`,
+    );
+  }
   assert.ok(
-    validateOverlayHotkey("Ctrl+Shift+T", ["Ctrl+D", "Ctrl+Shift+T"], true),
+    validateOverlayHotkey("Ctrl+Shift+T", ["Ctrl+D", "Ctrl+Shift+P", "Ctrl+Shift+T"], true),
     "3번째 단축키 배열 중복도 차단해야 한다",
   );
+  assert.ok(
+    validateOverlayHotkey("Ctrl+Alt+D", ["Ctrl+D", "Ctrl+Shift+P", "Ctrl+Shift+T", "Ctrl+Alt+D"], true),
+    "4번째 단축키 배열 중복도 차단해야 한다",
+  );
+
+  // 크래프팅 추천 프리셋 모두 유효하고 서로 중복이 없어야 한다.
+  assert.deepEqual([...CRAFT_HOTKEY_PRESETS], ["Ctrl+Alt+D", "Ctrl+Shift+E", "Alt+E", "F11"]);
+  assert.equal(new Set(CRAFT_HOTKEY_PRESETS).size, CRAFT_HOTKEY_PRESETS.length);
+  for (const preset of CRAFT_HOTKEY_PRESETS) {
+    assert.equal(validateOverlayHotkey(preset, [], true), null, `크래프팅 프리셋 '${preset}' 허용`);
+  }
 });
 
 test("validateOverlayHotkey는 PoE 인게임 키·한영 IME 키·OS 예약키·이중 단축키 중복을 모두 차단한다", () => {
@@ -175,13 +188,33 @@ test("keyboardEventToHotkey는 수식키 단독 입력을 무시하고 정상 �
 
 test("OverlayApp은 상단 인라인 핫키 버튼 대신 별도 앱 설정 팝업과 비교 오류/공용 슬롯명을 사용한다", () => {
   const overlaySrc = fs.readFileSync(path.join(DESKTOP_ROOT, "src/OverlayApp.tsx"), "utf8");
+  const settingsSrc = fs.readFileSync(
+    path.join(DESKTOP_ROOT, "src/OverlaySettingsModal.tsx"),
+    "utf8",
+  );
+  const libRs = fs.readFileSync(path.join(DESKTOP_ROOT, "src-tauri/src/lib.rs"), "utf8");
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.join(DESKTOP_ROOT, "src-tauri/tauri.conf.json"), "utf8"),
+  );
   assert.equal(overlaySrc.includes("hud-hotkey-btn"), false);
   assert.match(overlaySrc, /<OverlaySettingsModal\b/);
   assert.match(overlaySrc, /equipmentSlotLabel\(slot, lang\)/);
   assert.match(overlaySrc, /slotState\?\.blockedNormalization/);
   assert.match(overlaySrc, /overlay_set_toggle_app_hotkey/);
+  assert.match(overlaySrc, /overlay_set_craft_hotkey/);
+  assert.match(overlaySrc, /overlay_open_craft_item/);
+  assert.match(overlaySrc, /onOpenCraftManager=/);
+  assert.match(overlaySrc, /craftManagerBusy=/);
   assert.match(overlaySrc, /overlay_update_settings/);
   assert.match(overlaySrc, /overlay_open_main_app/);
+  assert.match(settingsSrc, /DEFAULT_CRAFT_HOTKEY/);
+  assert.match(settingsSrc, /CRAFT_HOTKEY_PRESETS/);
+  assert.match(settingsSrc, /onSaveCraftHotkey/);
+  assert.equal(settingsSrc.includes("Sparkles"), false);
+  assert.match(libRs, /__POB_DESKTOP_CRAFT_HANDOFF__/);
+  assert.match(libRs, /pob-desktop-craft-handoff/);
+  assert.match(libRs, /"open_craft"/);
+  assert.deepEqual(tauriConf.app.security.capabilities, ["overlay-local", "tree-hud-local"]);
 });
 
 test("관리자 대시보드와 에러 로그 패널은 데스크톱 앱 접속 현황과 클라이언트 필터를 노출한다", () => {
