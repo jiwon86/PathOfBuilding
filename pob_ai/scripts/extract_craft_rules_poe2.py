@@ -4,6 +4,7 @@ python pob_ai/scripts/extract_craft_rules_poe2.py [--archive ... | --cdn [URL]] 
 
 규칙 팩은 반입 파서(pob_ai/web/craft_api.py)와 브라우저 시뮬레이터가 함께 읽는다.
 - 베이스·접사 자격(첫 일치 SpawnWeight)·태그는 ggpk_mods_extract.mjs 결과를 그대로 쓴다.
+- 룬의 addsTags·접사 수 변화는 SoulCoreStats에서 슬롯별로 읽는다. 베이스 태그는 바꾸지 않는다.
 - 클라이언트의 SpawnWeight는 0/1뿐이고 실제 가중치는 서버에만 있으므로 weightModel은
   binary_equal이다. 후보 풀은 정확하지만 확률은 균등 가정이다.
 - 표시 줄은 스탯 설명(CSD)의 영어·한국어·일본어 원문에서 만든다. 굴리는 값은 {n} 자리로,
@@ -76,9 +77,10 @@ _BASE_DOMAINS = {
 }
 _PREFIX, _SUFFIX = 1, 2
 # 내재 속성으로 접두·접미 한도를 바꾸는 스탯(Dusk Ring "+1 Prefix Modifier allowed" 등).
+_MAX_SUFFIXES_STAT = "local_maximum_suffixes_allowed_+"
 _AFFIX_LIMIT_STATS = {
     "local_maximum_prefixes_allowed_+": "prefix",
-    "local_maximum_suffixes_allowed_+": "suffix",
+    _MAX_SUFFIXES_STAT: "suffix",
 }
 # PoB 2 ItemsTab makeItem에서 품질이 없는 종류(엔진 crafting.lua NO_QUALITY와 같다).
 _NO_QUALITY = frozenset({"Amulet", "Belt", "Jewel", "Quiver", "Ring"})
@@ -150,6 +152,7 @@ _TABLES: dict[str, list[str]] = {
         "BondedStatsValues",
     ],
     "SoulCoreStatCategories": ["Id"],
+    "Expedition2WarpingRuneStatToTag": ["Stat", "Tag"],
     "SoulCoreTypes": ["Id"],
     "SoulCoreLimits": ["Id", "Limit", "Text"],
     # 베이스가 주는 스킬(PoB 2 Export/Scripts/bases.lua와 같은 원천).
@@ -899,24 +902,58 @@ def runtime_base_tags(tags: Sequence[str]) -> tuple[list[str], list[str]]:
 
 def spawn_weight(weights: Sequence[Sequence[Any]], tags: Iterable[str]) -> int:
     """첫 일치 규칙: 목록 순서에서 처음 맞는 태그의 값을 쓴다."""
-    present = set(tags)
+    present = tags if isinstance(tags, (set, frozenset)) else set(tags)
     return next((w for tag, w in weights if tag in present), 0)
 
 
+def _spawn_pools(
+    bases: Sequence[Mapping[str, Any]], socketables: Sequence[Mapping[str, Any]]
+) -> dict[int, dict[str, set[frozenset[str]]]]:
+    """각 도메인에서 도달 가능한 태그 조합. 룬 효과는 호환되는 홈에 장착할 때만 더한다."""
+    rune_tags: dict[str, set[frozenset[str]]] = defaultdict(set)
+    for rune in socketables:
+        for slot, effects in rune["statsBySlot"].items():
+            if tags := effects.get("addsTags"):
+                rune_tags[slot].add(frozenset(tags))
+
+    pools: dict[int, dict[str, set[frozenset[str]]]] = {}
+    for client_domain, domains in _BASE_DOMAINS.items():
+        pools[client_domain] = {domain: set() for domain in domains}
+        for base in bases:
+            if base["domain"] not in domains:
+                continue
+            pool = pools[client_domain][base["domain"]]
+            base_tags = frozenset(base["tags"])
+            pool.add(base_tags)
+            if (
+                client_domain == _DESECRATED_DOMAIN
+                and base["itemClass"] in _JEWELLERY_CLASSES
+            ):
+                pool.add(base_tags | {"breach_desecration"})
+            if base["maxSockets"]:
+                for slot in base["augmentTypes"]:
+                    for added in rune_tags.get(slot, ()):
+                        pool.add(base_tags | added)
+    return pools
+
+
 def assign_tiers(mods: Sequence[dict[str, Any]]) -> None:
-    """같은 (domain, affixType, group)의 자연 생성 접사를 레벨 내림차순으로 티어를 매긴다."""
-    series: dict[tuple[str, str, str], set[int]] = defaultdict(set)
+    """같은 그룹의 일반 접사와 룬 전용 접사는 서로 배타적이지만 티어는 따로 매긴다."""
+    series: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for mod in mods:
         if not mod["essenceOnly"]:
-            series[mod["domain"], mod["affixType"], mod["group"]].add(mod["level"])
-    for mod in mods:
-        if mod["essenceOnly"]:
-            continue
-        levels = sorted(
-            series[mod["domain"], mod["affixType"], mod["group"]], reverse=True
-        )
-        mod["tier"] = levels.index(mod["level"]) + 1
-        mod["totalTiers"] = len(levels)
+            key = (
+                mod["domain"],
+                mod["affixType"],
+                mod["group"],
+                mod.get("warpingTag", ""),
+            )
+            series[key].append(mod)
+    for group in series.values():
+        levels = sorted({m["level"] for m in group}, reverse=True)
+        for mod in group:
+            mod["tier"] = levels.index(mod["level"]) + 1
+            mod["totalTiers"] = len(levels)
 
 
 # ---------------------------------------------------------------- PoB 2 연동
@@ -1114,6 +1151,10 @@ class Extraction:
         self.client = client
         self.templates = LineTemplates(csd)
         self.mods = ModCatalogue(client)
+        self.warping_tags = {
+            row["Stat"]: self.mods.tags[row["Tag"]]
+            for row in table_rows(client, "Expedition2WarpingRuneStatToTag")
+        }
         self.skills = GrantedSkills(client)
         self.items = localized_rows(client, "BaseItemTypes")
         self.item_ids = {r["Id"]: i for i, r in enumerate(self.items["en"])}
@@ -1230,14 +1271,19 @@ class Extraction:
                 change[side] += int(stat["min"])
         return change
 
-    def affixes(self, bases: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    def affixes(
+        self,
+        bases: Sequence[Mapping[str, Any]],
+        socketables: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
         """자연 생성 접사. 클라이언트 도메인이 맞는 베이스에서만 첫 일치 자격을 본다.
 
         Mods 표에서 바로 고른다. ggpk_mods_extract의 묶음은 클라이언트 태그만으로 거르므로
-        실행 중 태그(runtimeTags)로만 붙는 허리띠 제네시스 접사가 빠져 있다.
+        제네시스·룬처럼 실행 중 태그로만 붙는 접사가 빠져 있다.
         도메인 2 접사는 붙는 베이스(플라스크·호신부)로 나눈다. 둘 다에 붙는 행은 Id가
         전역 유일하도록 호신부 쪽을 charm:<Id>로 복제하고 clientId에 원래 Id를 둔다.
         """
+        pools = _spawn_pools(bases, socketables)
         out = []
         for i, row in enumerate(self.mods.rows["en"]):
             client_domain = row["Domain"]
@@ -1255,31 +1301,21 @@ class Extraction:
                 )
             ]
             domains = sorted(
-                {
-                    base["domain"]
-                    for base in bases
-                    if base["domain"] in _BASE_DOMAINS[client_domain]
-                    and (
-                        spawn_weight(weights, base["tags"])
-                        or (
-                            client_domain == _DESECRATED_DOMAIN
-                            and base["itemClass"] in _JEWELLERY_CLASSES
-                            and spawn_weight(
-                                weights, [*base["tags"], "breach_desecration"]
-                            )
-                        )
-                    )
-                }
+                domain
+                for domain, variants in pools[client_domain].items()
+                if any(spawn_weight(weights, tags) > 0 for tags in variants)
             )
             if not domains:
                 self.skipped["mods:no-listed-base"].append(row["Id"])
                 continue
             if client_domain != _FLASK_CHARM_DOMAIN:
-                out.append(
-                    self.mods.entry(
-                        i, _DOMAINS[client_domain], self.templates, essence_only=False
-                    )
+                entry = self.mods.entry(
+                    i, _DOMAINS[client_domain], self.templates, essence_only=False
                 )
+                positive = {tag for tag, weight in weights if weight > 0}
+                if len(positive) == 1 and positive.issubset(self.warping_tags.values()):
+                    entry["warpingTag"] = next(iter(positive))
+                out.append(entry)
                 continue
             for domain in domains:
                 entry = self.mods.entry(i, domain, self.templates, essence_only=False)
@@ -1634,6 +1670,18 @@ class Extraction:
                         slot_key,
                         {**{c: [] for c in LANGS}, "bonded": {c: [] for c in LANGS}},
                     )
+                    # 제작 자격은 번역된 효과 문구가 아닌 일반 홈 스탯에서 읽는다.
+                    for index, value in zip(
+                        row["Stats"], row["StatsValues"], strict=True
+                    ):
+                        if index in self.warping_tags and value:
+                            bundle.setdefault("addsTags", []).append(
+                                self.warping_tags[index]
+                            )
+                        if stats[index] == _MAX_SUFFIXES_STAT:
+                            bundle["maxSuffixesDelta"] = value
+                        if stats[index] == "local_maximum_mods_allowed_+":
+                            bundle["maxModsDelta"] = value
                     for code in LANGS:
                         bundle[code].extend(plain[code])
                         bundle["bonded"][code].extend(bonded[code])
@@ -1828,11 +1876,11 @@ def build_rules(
         soulcore_slot_map(),
     )
     bases = extraction.bases()
-    mods = extraction.affixes(bases)
+    socketables = extraction.socketables()
+    mods = extraction.affixes(bases, socketables)
     currencies = extraction.currencies(bases)
     essences = extraction.essences(bases, mods)
     omens = extraction.omens(currencies, essences)
-    socketables = extraction.socketables()
     assign_tiers(mods)
     rules = {
         "schemaVersion": 1,

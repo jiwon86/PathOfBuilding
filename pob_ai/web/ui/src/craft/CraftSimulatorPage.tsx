@@ -47,10 +47,13 @@ import {
   formatRolledLine,
   getAffixLimits,
   getEligibleCandidateMods,
+  getModWarpingInfluenceTag,
+  getSocketedCraftEffects,
   hydrateImportedCraftItem,
   inspectCraftItemMods,
   resolveBaseModTier,
   resolveModSpawnWeight,
+  resolveSocketableEntriesForBase,
   resolveSocketableLinesForBase,
   toggleArmedOmen,
   type CompiledCraftRules,
@@ -102,6 +105,21 @@ const DESECRATION_FACTION_LABEL: Record<string, [string, string]> = {
   kurgal: ["쿠르갈", "Kurgal"],
   breach: ["별세계", "Otherworldly"],
 };
+
+const WARPING_INFLUENCE_LABEL: Record<string, [string, string]> = {
+  decay: ["부패", "Decay"],
+  chronomancy: ["시간술", "Chronomancy"],
+  marksman: ["지정사수", "Marksman"],
+  berserking: ["광폭화", "Berserking"],
+  destruction: ["파괴", "Destruction"],
+  soul: ["영혼", "Soul"],
+};
+
+function formatWarpingTagLabel(tag: string, isKo: boolean): string {
+  const pair = WARPING_INFLUENCE_LABEL[tag.toLowerCase()];
+  if (pair) return isKo ? pair[0] : pair[1];
+  return tag;
+}
 
 const rulesMemoryCache = new Map<GameId, CraftRulesBundle>();
 
@@ -231,6 +249,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   const [runeSearch, setRuneSearch] = useState("");
   const [activeSocketIdx, setActiveSocketIdx] = useState(0);
   const [poolSearch, setPoolSearch] = useState("");
+  const [poolInfluenceOnly, setPoolInfluenceOnly] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
 
   // 목표 자동 굴림 & 몬테카를로 설정
@@ -923,6 +942,12 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     });
   }, [compiled, currentBase, essenceSearch]);
 
+  const socketedEffects = useMemo(
+    () => (compiled && currentItem ? getSocketedCraftEffects(compiled, currentItem) : null),
+    [compiled, currentItem],
+  );
+  const activeWarpingTags = socketedEffects?.extraTags ?? [];
+
   // 현재 베이스에 장착 가능한 룬 / 영혼 핵 목록
   const applicableSocketables = useMemo(() => {
     if (!compiled || !currentBase) return [];
@@ -931,18 +956,23 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       const lines = resolveSocketableLinesForBase(s, currentBase, isKo ? "ko" : "en");
       if (lines.length === 0) return false;
       if (!q) return true;
-      return `${s.name} ${s.nameKo ?? ""} ${lines.join(" ")}`.toLowerCase().includes(q);
+      const entries = resolveSocketableEntriesForBase(s, currentBase);
+      const tagWords = entries
+        .flatMap((e) => e.addsTags ?? [])
+        .map((tg) => `${tg} ${formatWarpingTagLabel(tg, true)} ${formatWarpingTagLabel(tg, false)}`)
+        .join(" ");
+      return `${s.name} ${s.nameKo ?? ""} ${lines.join(" ")} ${tagWords}`.toLowerCase().includes(q);
     });
   }, [compiled, currentBase, runeSearch, isKo]);
 
   // 현재 베이스에 등장 가능한 어픽스 그룹 목록 (목표 자동 굴림 & 후보 풀 탭용)
-  const candidatePoolPreview = useMemo(() => {
+  const candidatePoolAll = useMemo(() => {
     if (!compiled || !currentItem || !currentBase) return [];
     const minModLevel =
       heldTool?.type === "currency"
         ? compiled.currencyById.get(heldTool.id)?.minModLevel ?? 1
         : 1;
-    // 빈 희귀 상태 기준으로 현재 iLvl + 화폐 컷오프에서 뜰 수 있는 전체 후보를 보여준다.
+    // 빈 희귀 상태 기준으로 현재 iLvl + 장착 룬 태그 + 화폐 컷오프에서 뜰 수 있는 전체 후보를 보여준다.
     const virtualRare: CraftItemState = {
       ...currentItem,
       rarity: currentBase.allowedRarities.includes("RARE") ? "RARE" : "MAGIC",
@@ -950,30 +980,55 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       lockedLines: [],
     };
     const pool = getEligibleCandidateMods(compiled, virtualRare, { minModLevel });
+    return pool.candidates.map((c) => c.mod);
+  }, [compiled, currentItem, currentBase, heldTool]);
+
+  const candidateWarpingCount = useMemo(() => {
+    if (!compiled || activeWarpingTags.length === 0) return 0;
+    return candidatePoolAll.filter((m) => Boolean(getModWarpingInfluenceTag(compiled, m))).length;
+  }, [compiled, candidatePoolAll, activeWarpingTags.length]);
+
+  const candidatePoolPreview = useMemo(() => {
+    if (!compiled) return [];
     const q = poolSearch.trim().toLowerCase();
-    return pool.candidates
-      .map((c) => c.mod)
-      .filter((m) => {
-        if (!q) return true;
-        const linesBlob = m.lines.map((l) => `${l.en} ${l.ko ?? ""}`).join(" ");
-        return `${m.name} ${m.nameKo ?? ""} ${m.group} ${m.tags.join(" ")} ${linesBlob}`
-          .toLowerCase()
-          .includes(q);
+    const filterWarpOnly = poolInfluenceOnly && candidateWarpingCount > 0;
+    const filtered = candidatePoolAll.filter((m) => {
+      const warpTag = getModWarpingInfluenceTag(compiled, m);
+      if (filterWarpOnly && !warpTag) return false;
+      if (!q) return true;
+      const linesBlob = m.lines.map((l) => `${l.en} ${l.ko ?? ""}`).join(" ");
+      const warpBlob = warpTag
+        ? `${warpTag} ${formatWarpingTagLabel(warpTag, true)} ${formatWarpingTagLabel(warpTag, false)}`
+        : "";
+      return `${m.name} ${m.nameKo ?? ""} ${m.group} ${m.tags.join(" ")} ${warpBlob} ${linesBlob}`
+        .toLowerCase()
+        .includes(q);
+    });
+    // 영향력 룬을 장착한 상태에서는 새로 개방된 영향력 속성이 후보 풀 상단에 바로 보이도록 우선 정렬한다.
+    if (activeWarpingTags.length > 0) {
+      return [...filtered].sort((a, b) => {
+        const aw = getModWarpingInfluenceTag(compiled, a) ? 1 : 0;
+        const bw = getModWarpingInfluenceTag(compiled, b) ? 1 : 0;
+        if (aw !== bw) return bw - aw;
+        return 0;
       });
-  }, [compiled, currentItem, currentBase, heldTool, poolSearch]);
+    }
+    return filtered;
+  }, [compiled, candidatePoolAll, poolSearch, poolInfluenceOnly, candidateWarpingCount, activeWarpingTags.length]);
 
   const distinctTargetableGroups = useMemo(() => {
-    const map = new Map<string, { group: string; sampleLine: string; affixType: string }>();
+    const map = new Map<string, { group: string; sampleLine: string; affixType: string; warpingTag: string | null }>();
     for (const mod of candidatePoolPreview) {
       if (!mod.group || map.has(mod.group)) continue;
       const spec = mod.lines[0];
       const sampleLine = spec
         ? formatRolledLine(spec, spec.ranges.map(([, hi]) => hi), isKo ? "ko" : "en", false)
         : mod.group;
-      map.set(mod.group, { group: mod.group, sampleLine, affixType: mod.affixType });
+      const warpingTag = compiled ? getModWarpingInfluenceTag(compiled, mod) : null;
+      map.set(mod.group, { group: mod.group, sampleLine, affixType: mod.affixType, warpingTag });
     }
     return [...map.values()];
-  }, [candidatePoolPreview, isKo]);
+  }, [candidatePoolPreview, compiled, isKo]);
 
   // 가계부 시세 합산 (미확인 항목은 0 처리하지 않고 unpricedCount로 분리!)
   const computeSpendValuation = useCallback(
@@ -1337,7 +1392,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   }
 
   const affixCounts = countItemAffixes(currentItem);
-  const affixLimits = getAffixLimits(currentBase, currentItem.rarity);
+  const affixLimits = getAffixLimits(currentBase, currentItem.rarity, currentItem, compiled);
   const selectedCompare =
     pobCompareResults.find((r) => r.slot === targetEquipSlot) ?? pobCompareResults[0] ?? null;
 
@@ -1596,16 +1651,60 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     });
   };
 
+  const resolveTargetSocketIndex = (item: CraftItemState, preferredIdx: number): number => {
+    if (item.sockets <= 0) return 0;
+    const clamped = Math.min(preferredIdx, item.sockets - 1);
+    const curId = item.runes[clamped];
+    const curBound = Boolean(curId && compiled.socketableById.get(curId)?.isSocketBound);
+    if (!curBound) return clamped;
+    // 선택된 소켓이 귀속 룬으로 잠겨 있으면 비어 있거나 교체 가능한 다른 소켓을 자동 선택한다.
+    for (let i = 0; i < item.sockets; i += 1) {
+      if (!item.runes[i]) return i;
+    }
+    for (let i = 0; i < item.sockets; i += 1) {
+      const rid = item.runes[i];
+      if (!rid || !compiled.socketableById.get(rid)?.isSocketBound) return i;
+    }
+    return clamped;
+  };
+
   const openSocketableTooltip = (sock: CraftSocketableDef, el: HTMLElement) => {
     const dispName = (isKo ? sock.nameKo : sock.name) || sock.name;
+    const entries = resolveSocketableEntriesForBase(sock, currentBase);
     const lines = resolveSocketableLinesForBase(sock, currentBase, isKo ? "ko" : "en");
+    const bondedLines = entries.flatMap((entry) => {
+      const b = entry.bonded;
+      if (!b) return [];
+      return (isKo && b.ko?.length ? b.ko : lang === "ja" && b.ja?.length ? b.ja : b.en) ?? [];
+    });
+    const addedTags = [...new Set(entries.flatMap((e) => e.addsTags ?? []))];
+    const suffixDelta = entries.reduce((acc, e) => Math.max(acc, e.maxSuffixesDelta ?? 0), 0);
     const limitBadge =
       typeof sock.limit === "number"
         ? t(`장비당 최대 ${sock.limit}개`, `Limit: ${sock.limit}`)
         : sock.limit
-          ? (isKo ? sock.limit.ko : sock.limit.en) || t(`최대 ${sock.limit.count}개`, `Limit: ${sock.limit.count}`)
+          ? (isKo ? sock.limit.ko : sock.limit.en) || t(`동일 룬 최대 ${sock.limit.count}개`, `Limit: ${sock.limit.count}`)
           : null;
     const baseDisp = (isKo ? currentBase.nameKo : currentBase.name) || currentBase.name;
+    const targetIdx = resolveTargetSocketIndex(currentItem, activeSocketIdx);
+    const sockPreview =
+      currentItem.sockets > 0 && currentNode
+        ? evaluateCraftActionPreview(
+            compiled,
+            currentItem,
+            { type: "socket_rune", socketIndex: targetIdx, socketableId: sock.id },
+            armedOmenIds,
+            currentNode.prngState,
+          )
+        : null;
+    const modLines: NonNullable<CraftHoverTooltipData["modLines"]> = lines.map((text) => ({ text }));
+    for (const bLine of bondedLines) {
+      modLines.push({
+        prefixBadge: t("결속", "Bonded"),
+        prefixTone: "muted",
+        text: bLine,
+      });
+    }
     setHoverTip({
       tone: "socketable",
       title: dispName,
@@ -1616,15 +1715,27 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
           label: sock.kind === "soul_core" ? t("영혼 핵", "Soul Core") : t("룬", "Rune"),
           variant: "teal",
         },
-        ...(limitBadge ? [{ label: limitBadge, variant: "gold" as const }] : []),
+        ...addedTags.map((tg) => ({
+          label: t(`${formatWarpingTagLabel(tg, true)} 속성 개방`, `Unlocks ${formatWarpingTagLabel(tg, false)}`),
+          variant: "gold" as const,
+        })),
+        ...(suffixDelta > 0
+          ? [{ label: t(`접미어 최대 +${suffixDelta}`, `+${suffixDelta} Max Suffix`), variant: "gold" as const }]
+          : []),
+        ...(sock.isSocketBound
+          ? [{ label: t("소켓 귀속 (교체 불가)", "Socket Bound"), variant: "red" as const }]
+          : []),
+        ...(limitBadge ? [{ label: limitBadge, variant: "muted" as const }] : []),
       ],
       sectionLabel: t(`현재 장비(${baseDisp}) 장착 효과`, `Socket effect on ${baseDisp}`),
-      modLines: lines.map((text) => ({ text })),
+      modLines,
       statusText:
         currentItem.sockets === 0
           ? t("먼저 '장인의 오브로 소켓 뚫기'로 홈을 추가하세요.", "Add a socket with Artificer's Orb first.")
-          : t(`클릭 시 소켓 #${Math.min(activeSocketIdx, currentItem.sockets - 1) + 1}에 즉시 장착`, `Click to socket into #${Math.min(activeSocketIdx, currentItem.sockets - 1) + 1}`),
-      statusTone: currentItem.sockets === 0 ? "blocked" : "ok",
+          : sockPreview && !sockPreview.canApply
+            ? (isKo ? sockPreview.reasonKo : sockPreview.reasonEn) || sockPreview.reasonKo
+            : t(`클릭 시 소켓 #${targetIdx + 1}에 즉시 장착`, `Click to socket into #${targetIdx + 1}`),
+      statusTone: currentItem.sockets === 0 || (sockPreview && !sockPreview.canApply) ? "blocked" : "ok",
       anchorRect: readAnchorRect(el),
     });
   };
@@ -1861,6 +1972,16 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                     {t("접미", "S")} {affixCounts.suffixes}/{affixLimits.maxSuffixes}
                   </span>
                 </span>
+                {activeWarpingTags.map((tag) => (
+                  <span key={tag} className="craft-affix-pill is-warping">
+                    {t(`${formatWarpingTagLabel(tag, true)} 영향력`, `${formatWarpingTagLabel(tag, false)} Influence`)}
+                  </span>
+                ))}
+                {(socketedEffects?.maxSuffixesDelta ?? 0) > 0 && (
+                  <span className="craft-affix-pill is-t1">
+                    {t(`접미어 +${socketedEffects!.maxSuffixesDelta}`, `+${socketedEffects!.maxSuffixesDelta} Suffix`)}
+                  </span>
+                )}
                 {currentItem.hinekoraLocked && (
                   <span className="craft-inline-lock-tag">
                     <Lock size={10} />
@@ -2055,7 +2176,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                     {activeSlot.choices.map((ch, idx) => {
                       const modDef = compiled.modById.get(ch.modId);
                       if (!modDef) return null;
-                      const localTier = resolveBaseModTier(compiled, currentBase, modDef);
+                      const localTier = resolveBaseModTier(compiled, currentBase, modDef, activeWarpingTags);
                       const modName = (
                         isKo ? modDef.nameKo || modDef.name : modDef.name
                       ).replace(/^-\s+/, "");
@@ -2122,6 +2243,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                         "craft-affix-row" +
                         (row.fractured ? " is-fractured" : "") +
                         (row.desecrated ? " is-desecrated" : "") +
+                        (row.warpingInfluence ? " is-warping" : "") +
                         (isVictim ? " is-victim" : "") +
                         (isAdded ? " is-added" : "")
                       }
@@ -2135,6 +2257,11 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                         </span>
                         <span style={{ color: "var(--cs-dim)" }}>Lv.{row.level}</span>
                         {row.affixName && <strong style={{ color: "#e5dac3" }}>{row.affixName}</strong>}
+                        {row.warpingInfluence && (
+                          <span className="craft-affix-pill is-warping">
+                            {formatWarpingTagLabel(row.warpingInfluence, isKo)}
+                          </span>
+                        )}
                         {row.desecrated && (
                           <span className="craft-affix-pill is-desecrated">
                             {facLabel
@@ -2362,7 +2489,8 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                     <option value="">{t("+ 목표 옵션 계열 추가 (최대 3개)…", "+ Add target affix group…")}</option>
                     {distinctTargetableGroups.map((g) => (
                       <option key={g.group} value={g.group}>
-                        [{g.affixType === "Prefix" ? "접두" : "접미"}] {g.sampleLine}
+                        [{g.warpingTag ? `${formatWarpingTagLabel(g.warpingTag, isKo)} · ` : ""}
+                        {g.affixType === "Prefix" ? t("접두", "P") : t("접미", "S")}] {g.sampleLine}
                       </option>
                     ))}
                   </select>
@@ -2546,29 +2674,60 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
 
             {subTab === "pool" && (
               <div style={{ display: "grid", gap: 8 }}>
+                {candidateWarpingCount > 0 && (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 11.5, color: "#d8b4fe" }}>
+                      {t(
+                        `장착한 영향력 룬(${activeWarpingTags.map((tg) => formatWarpingTagLabel(tg, true)).join(" · ")}) 전용 속성 ${candidateWarpingCount}종이 풀에 개방되었습니다.`,
+                        `${candidateWarpingCount} ${activeWarpingTags.map((tg) => formatWarpingTagLabel(tg, false)).join(" · ")} influence mods unlocked by socketed rune.`,
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className={`craft-sim-btn ${poolInfluenceOnly ? "is-active" : ""}`}
+                      onClick={() => setPoolInfluenceOnly((v) => !v)}
+                    >
+                      {poolInfluenceOnly
+                        ? t(`전체 후보 보기 (${candidatePoolAll.length})`, `Show All (${candidatePoolAll.length})`)
+                        : t(`영향력 속성만 보기 (${candidateWarpingCount})`, `Influence Only (${candidateWarpingCount})`)}
+                    </button>
+                  </div>
+                )}
                 <input
                   type="text"
                   className="craft-sim-select"
-                  placeholder={t("가능 옵션·티어 검색 (선택한 화폐 최소 레벨 컷오프 자동 반영)…", "Search rollable mods for current base & held orb cutoff…")}
+                  placeholder={t("가능 옵션·티어·영향력 검색 (선택한 화폐 최소 레벨 컷오프 자동 반영)…", "Search rollable mods for current base & held orb cutoff…")}
                   value={poolSearch}
                   onChange={(e) => setPoolSearch(e.target.value)}
                 />
                 <ul className="craft-ledger-list" style={{ maxHeight: 280 }}>
                   {candidatePoolPreview.slice(0, 100).map((mod) => {
-                    const localTier = resolveBaseModTier(compiled, currentBase, mod).tier;
+                    const localTier = resolveBaseModTier(compiled, currentBase, mod, activeWarpingTags);
+                    const warpTag = getModWarpingInfluenceTag(compiled, mod);
                     return (
-                      <li key={mod.id} className="craft-ledger-item" style={{ alignItems: "flex-start", flexDirection: "column", gap: 2 }}>
-                        <div style={{ display: "flex", gap: 6, width: "100%", alignItems: "center" }}>
+                      <li
+                        key={mod.id}
+                        className={`craft-ledger-item ${warpTag ? "is-warping-pool-row" : ""}`}
+                        style={{ alignItems: "flex-start", flexDirection: "column", gap: 2 }}
+                      >
+                        <div style={{ display: "flex", gap: 6, width: "100%", alignItems: "center", flexWrap: "wrap" }}>
                           <span className={`craft-affix-pill ${mod.affixType === "Prefix" ? "is-prefix" : "is-suffix"}`}>
-                            {mod.affixType === "Prefix" ? "접두" : "접미"}
+                            {mod.affixType === "Prefix" ? t("접두", "P") : t("접미", "S")}
                           </span>
-                          <span className={`craft-affix-pill ${localTier === 1 ? "is-t1" : "is-tier"}`}>
-                            {localTier !== null ? `T${localTier}` : "Ess"}
+                          <span className={`craft-affix-pill ${localTier.tier === 1 ? "is-t1" : "is-tier"}`}>
+                            {localTier.tier !== null
+                              ? `T${localTier.tier}${localTier.totalTiers ? `/${localTier.totalTiers}` : ""}`
+                              : "Ess"}
                           </span>
+                          {warpTag && (
+                            <span className="craft-affix-pill is-warping">
+                              {formatWarpingTagLabel(warpTag, isKo)}
+                            </span>
+                          )}
                           <small style={{ color: "var(--cs-dim)" }}>Lv.{mod.level}</small>
                           <strong style={{ fontSize: 11.5 }}>{(isKo ? mod.nameKo : mod.name) || mod.name}</strong>
                         </div>
-                        <div style={{ color: "#9db7eb", fontSize: 11.5 }}>
+                        <div style={{ color: warpTag ? "#d8b4fe" : "#9db7eb", fontSize: 11.5 }}>
                           {mod.lines
                             .map((l) => formatRolledLine(l, l.ranges.map(([, hi]) => hi), isKo ? "ko" : "en", true))
                             .join(" / ")}
@@ -3050,16 +3209,27 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                           </button>
                         ) : (
                           <>
-                            {Array.from({ length: currentItem.sockets }, (_, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                className={`craft-sim-btn ${activeSocketIdx === idx ? "is-active" : ""}`}
-                                onClick={() => setActiveSocketIdx(idx)}
-                              >
-                                {t(`소켓 #${idx + 1}`, `Socket #${idx + 1}`)}
-                              </button>
-                            ))}
+                            {Array.from({ length: currentItem.sockets }, (_, idx) => {
+                              const rId = currentItem.runes[idx];
+                              const sock = rId ? compiled.socketableById.get(rId) : undefined;
+                              const isBound = Boolean(sock?.isSocketBound);
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  className={`craft-sim-btn ${activeSocketIdx === idx ? "is-active" : ""}`}
+                                  onClick={() => setActiveSocketIdx(idx)}
+                                  title={
+                                    sock
+                                      ? `${(isKo ? sock.nameKo : sock.name) || sock.name}${isBound ? (isKo ? " (소켓 귀속)" : " (Socket Bound)") : ""}`
+                                      : t("빈 소켓", "Empty socket")
+                                  }
+                                >
+                                  {isBound && <Lock size={11} />}
+                                  <span>{t(`소켓 #${idx + 1}`, `Socket #${idx + 1}`)}</span>
+                                </button>
+                              );
+                            })}
                             {currentItem.sockets < currentBase.maxSockets && (
                               <button
                                 type="button"
@@ -3079,20 +3249,36 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                                 + {t("장인의 오브", "Artificer's Orb")}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="craft-sim-btn"
-                              onClick={() =>
-                                commitTransition(
-                                  { type: "socket_rune", socketIndex: activeSocketIdx, socketableId: null },
-                                  `소켓 #${activeSocketIdx + 1} 비우기`,
-                                  `Clear Socket #${activeSocketIdx + 1}`,
-                                  { keepToolHeld: true },
-                                )
-                              }
-                            >
-                              {t("선택 소켓 비우기", "Empty Socket")}
-                            </button>
+                            {(() => {
+                              const safeIdx = Math.min(activeSocketIdx, Math.max(0, currentItem.sockets - 1));
+                              const selId = currentItem.runes[safeIdx];
+                              const selBound = Boolean(selId && compiled.socketableById.get(selId)?.isSocketBound);
+                              return (
+                                <button
+                                  type="button"
+                                  className="craft-sim-btn"
+                                  disabled={!selId || selBound}
+                                  title={
+                                    selBound
+                                      ? t(
+                                          "소켓 귀속 룬은 비울 수 없습니다. 상단 되돌리기(Ctrl+Z)를 사용하세요.",
+                                          "Socket Bound runes cannot be removed. Use Undo (Ctrl+Z).",
+                                        )
+                                      : undefined
+                                  }
+                                  onClick={() =>
+                                    commitTransition(
+                                      { type: "socket_rune", socketIndex: safeIdx, socketableId: null },
+                                      `소켓 #${safeIdx + 1} 비우기`,
+                                      `Clear Socket #${safeIdx + 1}`,
+                                      { keepToolHeld: true },
+                                    )
+                                  }
+                                >
+                                  {selBound ? t("귀속됨 (해제 불가)", "Socket Bound") : t("선택 소켓 비우기", "Empty Socket")}
+                                </button>
+                              );
+                            })()}
                           </>
                         )}
                       </div>
@@ -3106,32 +3292,55 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                     </div>
                     <div className="craft-catalog-scroll">
                       {applicableSocketables.map((sock) => {
+                        const entries = resolveSocketableEntriesForBase(sock, currentBase);
                         const lines = resolveSocketableLinesForBase(sock, currentBase, isKo ? "ko" : "en");
+                        const addedTags = [...new Set(entries.flatMap((e) => e.addsTags ?? []))];
+                        const suffixDelta = entries.reduce((acc, e) => Math.max(acc, e.maxSuffixesDelta ?? 0), 0);
                         return (
                           <button
                             key={sock.id}
                             type="button"
-                            className={`craft-catalog-row ${currentItem.sockets === 0 ? "is-disabled" : ""}`}
+                            className={`craft-catalog-row ${currentItem.sockets === 0 ? "is-disabled" : ""} ${addedTags.length > 0 || suffixDelta > 0 ? "is-warping-rune" : ""}`}
                             aria-disabled={currentItem.sockets === 0}
                             onPointerEnter={(e) => openSocketableTooltip(sock, e.currentTarget)}
                             onPointerLeave={() => setHoverTip(null)}
                             onClick={() => {
                               if (currentItem.sockets === 0) return;
+                              const targetIdx = resolveTargetSocketIndex(currentItem, activeSocketIdx);
                               commitTransition(
                                 {
                                   type: "socket_rune",
-                                  socketIndex: Math.min(activeSocketIdx, Math.max(0, currentItem.sockets - 1)),
+                                  socketIndex: targetIdx,
                                   socketableId: sock.id,
                                 },
                                 `${sock.nameKo || sock.name} 장착`,
                                 `Socket ${sock.name}`,
                                 { keepToolHeld: true },
                               );
+                              // 다음 빈 소켓이 있으면 자동으로 선택을 넘겨 2소켓 연속 장착을 편하게 만든다.
+                              for (let nextIdx = 0; nextIdx < currentItem.sockets; nextIdx += 1) {
+                                if (nextIdx !== targetIdx && !currentItem.runes[nextIdx]) {
+                                  setActiveSocketIdx(nextIdx);
+                                  break;
+                                }
+                              }
                             }}
                           >
                             {sock.iconUrl && <img src={sock.iconUrl} alt="" loading="lazy" />}
                             <span className="craft-catalog-row-text">
-                              <strong>{(isKo ? sock.nameKo : sock.name) || sock.name}</strong>
+                              <span style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                                <strong>{(isKo ? sock.nameKo : sock.name) || sock.name}</strong>
+                                {addedTags.map((tg) => (
+                                  <span key={tg} className="craft-affix-pill is-warping">
+                                    {formatWarpingTagLabel(tg, isKo)}
+                                  </span>
+                                ))}
+                                {suffixDelta > 0 && (
+                                  <span className="craft-affix-pill is-t1">
+                                    {t(`접미 +${suffixDelta}`, `+${suffixDelta}S`)}
+                                  </span>
+                                )}
+                              </span>
                               <small>{lines.join(" · ")}</small>
                             </span>
                           </button>

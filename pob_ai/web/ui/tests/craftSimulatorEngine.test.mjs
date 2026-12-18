@@ -13,6 +13,10 @@ import {
   createBlankCraftItem,
   evaluateCraftActionPreview,
   formatRolledLine,
+  getAffixLimits,
+  getEligibleCandidateMods,
+  getModWarpingInfluenceTag,
+  getSocketedExtraTags,
   hydrateImportedCraftItem,
   inspectCraftItemMods,
   matchesCraftTarget,
@@ -834,6 +838,241 @@ test("실제 PoE 2 규칙 번들(poe2.json.gz) 및 152개 공식 아이콘 에�
   );
   assert.equal(revealCorrupted.applied, true);
   assert.equal(revealCorrupted.item.pendingDesecration?.length, 5);
+
+  // ── PoE 2 왜곡 영향력 룬 6종(카틀라·콜르·우트레드·보라나·스루드·메드베드) + 세를의 승리(+1 접미어) + 소켓 귀속/GenericLimit1 실번들 검증 ──
+  const glovesBase = realBundle.bases.find(
+    (b) => b.itemClass === "Gloves" && b.maxSockets >= 1 && b.reqLevel >= 65,
+  );
+  const bootsBase = realBundle.bases.find(
+    (b) => b.itemClass === "Boots" && b.maxSockets >= 1 && b.reqLevel >= 65,
+  );
+  const helmetBase = realBundle.bases.find(
+    (b) => b.itemClass === "Helmet" && b.maxSockets >= 1 && b.reqLevel >= 65,
+  );
+  const strBodyBase = realBundle.bases.find(
+    (b) =>
+      b.itemClass === "Body Armour" &&
+      b.maxSockets >= 2 &&
+      b.tags.includes("str_armour") &&
+      !b.tags.includes("dex_armour") &&
+      !b.tags.includes("int_armour"),
+  );
+  const wandBase = realBundle.bases.find(
+    (b) => b.itemClass === "Wand" && b.maxSockets >= 1 && b.tags.includes("wand"),
+  );
+  const maceBase = realBundle.bases.find(
+    (b) => b.itemClass === "Two Hand Mace" && b.maxSockets >= 2,
+  );
+  assert.ok(glovesBase && bootsBase && helmetBase && strBodyBase && wandBase && maceBase);
+
+  const katla = compiled.socketableById.get("katlas-gloom");
+  assert.ok(katla, "카틀라의 순흑(katlas-gloom) 룬이 존재해야 합니다");
+  assert.equal(katla.isSocketBound, true);
+  // 부위 엄격 매칭: 카틀라의 순흑은 장갑 전용이므로 장화·갑옷에는 매칭되면 안 된다.
+  assert.ok(resolveSocketableLinesForBase(katla, glovesBase, "ko").length > 0);
+  assert.deepEqual(resolveSocketableLinesForBase(katla, bootsBase, "ko"), []);
+  assert.deepEqual(resolveSocketableLinesForBase(katla, strBodyBase, "ko"), []);
+
+  // 1) 장갑: 카틀라 장착 전에는 부패(decay) 후보 0개 → 장착 후 23개(접두10·접미13) 개방
+  const [blankGloves, gp0] = createBlankCraftItem(compiled, glovesBase.id, 82, createPrngState("katla-gloves-1"));
+  const rareBeforeKatla = applyCraftAction(compiled, blankGloves, { type: "currency", currencyId: "alchemy" }, [], gp0);
+  const poolBeforeKatla = getEligibleCandidateMods(
+    compiled,
+    { ...rareBeforeKatla.item, mods: [] },
+    { targetRarity: "RARE" },
+  );
+  assert.equal(
+    poolBeforeKatla.candidates.filter((c) => getModWarpingInfluenceTag(compiled, c.mod) === "decay").length,
+    0,
+  );
+
+  // 소켓 1칸 뚫고 카틀라의 순흑 장착
+  const gSock1 = applyCraftAction(compiled, blankGloves, { type: "currency", currencyId: "artificer" }, [], gp0);
+  const withKatla = applyCraftAction(
+    compiled,
+    gSock1.item,
+    { type: "socket_rune", socketIndex: 0, socketableId: "katlas-gloom" },
+    [],
+    gSock1.prngState,
+  );
+  assert.equal(withKatla.applied, true);
+  assert.deepEqual(getSocketedExtraTags(compiled, withKatla.item), ["decay"]);
+
+  const poolWithKatla = getEligibleCandidateMods(
+    compiled,
+    { ...withKatla.item, rarity: "RARE", mods: [] },
+    { targetRarity: "RARE" },
+  );
+  const decayCandidates = poolWithKatla.candidates.filter(
+    (c) => getModWarpingInfluenceTag(compiled, c.mod) === "decay",
+  );
+  assert.equal(decayCandidates.length, 23, "카틀라의 순흑 장착 장갑(iLvl 82)은 부패 속성 23종을 개방해야 합니다");
+  assert.equal(decayCandidates.filter((c) => c.mod.affixType === "Prefix").length, 10);
+  assert.equal(decayCandidates.filter((c) => c.mod.affixType === "Suffix").length, 13);
+
+  // 부패 접사의 로컬 티어 검증: DecayInfluenceWitherMagnitude2(Lv.75)는 지팡이 일반 위축에 오염되지 않고 T1/2여야 한다
+  const witherT1 = compiled.modById.get("DecayInfluenceWitherMagnitude2");
+  const witherT2 = compiled.modById.get("DecayInfluenceWitherMagnitude1");
+  assert.ok(witherT1 && witherT2);
+  assert.deepEqual(resolveBaseModTier(compiled, glovesBase, witherT1, ["decay"]), { tier: 1, totalTiers: 2 });
+  assert.deepEqual(resolveBaseModTier(compiled, glovesBase, witherT2, ["decay"]), { tier: 2, totalTiers: 2 });
+
+  // 소켓 귀속(isSocketBound) 검증: 카틀라 제거 및 덮어쓰기 모두 차단되어야 한다
+  const removeKatla = applyCraftAction(
+    compiled,
+    withKatla.item,
+    { type: "socket_rune", socketIndex: 0, socketableId: null },
+    [],
+    withKatla.prngState,
+  );
+  assert.equal(removeKatla.applied, false);
+  const overwriteKatla = applyCraftAction(
+    compiled,
+    withKatla.item,
+    { type: "socket_rune", socketIndex: 0, socketableId: "kolrs-hunt" },
+    [],
+    withKatla.prngState,
+  );
+  assert.equal(overwriteKatla.applied, false);
+
+  // 실제 카틀라 장착 장갑에서 연금술 + 완벽한 혼돈을 굴리면 부패 속성이 실제로 등장하고 인스펙터에 warpingInfluence='decay'가 찍힌다
+  const rareKatla = applyCraftAction(compiled, withKatla.item, { type: "currency", currencyId: "alchemy" }, [], withKatla.prngState);
+  let katlaCurItem = rareKatla.item;
+  let katlaCurP = rareKatla.prngState;
+  let hitDecay = inspectCraftItemMods(compiled, katlaCurItem, "ko").some((r) => r.warpingInfluence === "decay");
+  for (let attempt = 0; !hitDecay && attempt < 40; attempt += 1) {
+    const ch = applyCraftAction(compiled, katlaCurItem, { type: "currency", currencyId: "perfect-chaos" }, [], katlaCurP);
+    assert.equal(ch.applied, true);
+    katlaCurItem = ch.item;
+    katlaCurP = ch.prngState;
+    if (inspectCraftItemMods(compiled, katlaCurItem, "ko").some((r) => r.warpingInfluence === "decay")) {
+      hitDecay = true;
+    }
+  }
+  assert.equal(hitDecay, true, "카틀라의 순흑 장착 장갑에서 완벽한 혼돈 반복 시 부패 속성이 실제 추첨되어야 합니다");
+  assert.match(buildPobRawFromCraftItem(compiled, katlaCurItem), /Rune 1: Katla's Gloom/);
+
+  // 2) 2소켓 힘 갑옷: GenericLimit1 공존(메드베드 + 세를 허용, 메드베드 중복 차단) + 세를의 승리(+1 접미어, 총 7속성) 검증
+  const [blankBody, bp0] = createBlankCraftItem(compiled, strBodyBase.id, 82, createPrngState("body-serle-1"));
+  const bSock1 = applyCraftAction(compiled, blankBody, { type: "currency", currencyId: "artificer" }, [], bp0);
+  const bSock2 = applyCraftAction(compiled, bSock1.item, { type: "currency", currencyId: "artificer" }, [], bSock1.prngState);
+  const withMedved = applyCraftAction(
+    compiled,
+    bSock2.item,
+    { type: "socket_rune", socketIndex: 0, socketableId: "medveds-tending" },
+    [],
+    bSock2.prngState,
+  );
+  assert.equal(withMedved.applied, true);
+  // 비호환 부위(카틀라 장갑 전용 룬을 갑옷 2번 소켓에 장착 시도) 차단
+  const wrongSlotRune = applyCraftAction(
+    compiled,
+    withMedved.item,
+    { type: "socket_rune", socketIndex: 1, socketableId: "katlas-gloom" },
+    [],
+    withMedved.prngState,
+  );
+  assert.equal(wrongSlotRune.applied, false);
+  // 같은 GenericLimit1 룬 중복 차단
+  const dupMedved = applyCraftAction(
+    compiled,
+    withMedved.item,
+    { type: "socket_rune", socketIndex: 1, socketableId: "medveds-tending" },
+    [],
+    withMedved.prngState,
+  );
+  assert.equal(dupMedved.applied, false);
+  // 다른 GenericLimit1 룬(세를의 승리)은 2번 소켓에 공존 가능
+  const withMedvedAndSerle = applyCraftAction(
+    compiled,
+    withMedved.item,
+    { type: "socket_rune", socketIndex: 1, socketableId: "serles-triumph" },
+    [],
+    withMedved.prngState,
+  );
+  assert.equal(withMedvedAndSerle.applied, true, "GenericLimit1은 서로 다른 룬(메드베드 + 세를) 공존을 허용해야 합니다");
+
+  // 세를의 승리(+1 접미어, +1 최대 속성): 마법 1P/2S(총3), 희귀 3P/4S(총7) 한도 반영 및 실제 4번째 접미어 엑잘 부여 검증
+  assert.deepEqual(getAffixLimits(strBodyBase, "MAGIC", withMedvedAndSerle.item, compiled), {
+    maxPrefixes: 1,
+    maxSuffixes: 2,
+    maxTotal: 3,
+  });
+  assert.deepEqual(getAffixLimits(strBodyBase, "RARE", withMedvedAndSerle.item, compiled), {
+    maxPrefixes: 3,
+    maxSuffixes: 4,
+    maxTotal: 7,
+  });
+  const craftBody = applyCraftAction(
+    compiled,
+    withMedvedAndSerle.item,
+    { type: "currency", currencyId: "alchemy" },
+    [],
+    withMedvedAndSerle.prngState,
+  );
+  let curItem = craftBody.item;
+  let curP = craftBody.prngState;
+  for (let i = 0; i < 6; i += 1) {
+    const ex = applyCraftAction(compiled, curItem, { type: "currency", currencyId: "exalt" }, [], curP);
+    if (!ex.applied) break;
+    curItem = ex.item;
+    curP = ex.prngState;
+  }
+  assert.equal(curItem.mods.length, 7, "세를의 승리 장착 희귀 장비는 총 7개(접두3+접미4) 속성을 채울 수 있어야 합니다");
+  assert.equal(curItem.mods.filter((m) => m.affixType === "Prefix").length, 3);
+  assert.equal(curItem.mods.filter((m) => m.affixType === "Suffix").length, 4);
+
+  // 3) 콜르의 사냥(지정사수) + 일반 장갑 치명타 확률 티어 독립성 검증
+  const withKolr = applyCraftAction(
+    compiled,
+    gSock1.item,
+    { type: "socket_rune", socketIndex: 0, socketableId: "kolrs-hunt" },
+    [],
+    gSock1.prngState,
+  );
+  assert.equal(withKolr.applied, true);
+  const kolrPool = getEligibleCandidateMods(
+    compiled,
+    { ...withKolr.item, rarity: "RARE", mods: [] },
+    { targetRarity: "RARE" },
+  );
+  assert.equal(
+    kolrPool.candidates.filter((c) => getModWarpingInfluenceTag(compiled, c.mod) === "marksman").length,
+    28,
+  );
+  const marksmanCrit3 = compiled.modById.get("MarksmanInfluenceCriticalHitChance3");
+  const normalCrit5 = compiled.modById.get("CriticalStrikeChance5");
+  assert.ok(marksmanCrit3 && normalCrit5);
+  assert.deepEqual(resolveBaseModTier(compiled, glovesBase, marksmanCrit3, ["marksman"]), { tier: 1, totalTiers: 3 });
+  assert.deepEqual(resolveBaseModTier(compiled, glovesBase, normalCrit5, ["marksman"]), { tier: 1, totalTiers: 5 });
+
+  // 4) 나머지 4종 영향력 룬(우트레드·보라나·메드베드·스루드) + 선행 0 차단(First-Match-Wins) 검증
+  const checkRuneUnlocks = (base, runeId, expectedTag, expectedCount) => {
+    const [bItem, pInit] = createBlankCraftItem(compiled, base.id, 82, createPrngState(`warp-${runeId}`));
+    const sRes = applyCraftAction(compiled, bItem, { type: "currency", currencyId: "artificer" }, [], pInit);
+    const rRes = applyCraftAction(
+      compiled,
+      sRes.item,
+      { type: "socket_rune", socketIndex: 0, socketableId: runeId },
+      [],
+      sRes.prngState,
+    );
+    assert.equal(rRes.applied, true, `${runeId} 장착 실패: ${rRes.reasonKo}`);
+    const pool = getEligibleCandidateMods(
+      compiled,
+      { ...rRes.item, rarity: "RARE", mods: [] },
+      { targetRarity: "RARE" },
+    );
+    const unlocked = pool.candidates.filter((c) => getModWarpingInfluenceTag(compiled, c.mod) === expectedTag);
+    assert.equal(unlocked.length, expectedCount, `${runeId} (${base.itemClass}) 개방 후보 수 불일치`);
+  };
+  checkRuneUnlocks(bootsBase, "uhtreds-sidereus", "chronomancy", 17);
+  checkRuneUnlocks(helmetBase, "voranas-carnage", "berserking", 30);
+  // 힘 갑옷(str_armour)은 영혼(soul) 공통 9개 + 힘 전용 하이브리드 2개 = 11개만 개방(민첩/지능 전용 0 차단 유지)
+  checkRuneUnlocks(strBodyBase, "medveds-tending", "soul", 11);
+  // 마법봉(caster)은 파괴(destruction) 7종, 양손 철퇴(melee weapon)는 주문 마나 증폭 제외 6종
+  checkRuneUnlocks(wandBase, "thruds-might", "destruction", 7);
+  checkRuneUnlocks(maceBase, "thruds-might", "destruction", 6);
 });
 
 test("베이스 선선택기(CraftBaseSelector) 필터·정렬·고정옵션 검색 및 PoE 2 Ctrl+C 안내 일관성 검증", async () => {

@@ -110,6 +110,8 @@ export interface CraftModDef {
   tags: string[];
   /** 첫 일치(First-Match-Wins) 순서가 보존된 [태그, 가중치] 배열 */
   spawnWeights: Array<[string, number]>;
+  /** 왜곡 영향력 룬으로 개방되는 접사의 영향력 태그 (예: "decay", "marksman") */
+  warpingTag?: string | null;
   essenceOnly?: boolean;
   stats?: CraftRawStatRange[];
   lines: CraftStatLineSpec[];
@@ -230,6 +232,14 @@ export interface CraftSocketableStatLines {
     ko?: string[] | null;
     ja?: string[] | null;
   };
+  /** 장착 시 장비에 추가로 부여되는 제작/영향력 스폰 태그 (예: 카틀라의 순흑 → ["decay"]) */
+  addsTags?: string[];
+  /** 장착 시 허용 최대 접두어 수 증감치 */
+  maxPrefixesDelta?: number;
+  /** 장착 시 허용 최대 접미어 수 증감치 (예: 세를의 승리 → +1) */
+  maxSuffixesDelta?: number;
+  /** 장착 시 허용 최대 총 속성 수 증감치 (예: 세를의 승리 → +1) */
+  maxModsDelta?: number;
 }
 
 export interface CraftSocketableLimitInfo {
@@ -246,7 +256,15 @@ export interface CraftSocketableDef {
   name: string;
   nameKo?: string | null;
   nameJa?: string | null;
+  baseId?: string;
+  reqLevel?: number;
   limit?: number | CraftSocketableLimitInfo | null;
+  /** 소켓 귀속(Socket Bound) 룬 여부 (장착 후 제거·교체·추출 불가) */
+  isSocketBound?: boolean;
+  canSocketInMartialArtistSlots?: boolean;
+  canSocketInUniqueItems?: boolean;
+  canSocketInJewellery?: boolean;
+  canSocketInCorruptedSanctified?: boolean;
   statsBySlot: Record<string, CraftSocketableStatLines>;
   economyName?: string | null;
   iconUrl?: string | null;

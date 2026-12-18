@@ -210,11 +210,20 @@ def test_tiers_count_down_from_the_highest_level_in_each_group() -> None:
         if mod["essenceOnly"]:
             assert mod["tier"] is None
             continue
-        groups[(mod["domain"], mod["affixType"], mod["group"])].append(mod)
+        key = mod["domain"], mod["affixType"], mod["group"], mod.get("warpingTag")
+        groups[key].append(mod)
     strength = sorted(
-        (m for m in groups[("item", "Suffix", "Strength")]), key=lambda m: m["level"]
+        groups[("item", "Suffix", "Strength", None)], key=lambda m: m["level"]
     )
     assert [m["tier"] for m in strength] == list(range(len(strength), 0, -1))
+    for group, tag, levels in (
+        ("CriticalStrikeChance", "marksman", [45, 65, 75]),
+        ("WitheredEffect", "decay", [45, 75]),
+    ):
+        assert groups["item", "Suffix", group, None]
+        assert (
+            sorted(m["level"] for m in groups["item", "Suffix", group, tag]) == levels
+        )
     for mods in groups.values():
         levels = sorted({m["level"] for m in mods}, reverse=True)
         for mod in mods:
@@ -236,6 +245,55 @@ def test_spawn_weight_takes_the_first_tag_the_item_has() -> None:
         == 1
     )
     assert pack_rules.spawn_weight(weights, {"belt", "default"}) == 0
+
+
+def test_warping_runes_unlock_only_weighted_modifiers_on_their_slots() -> None:
+    rules = _pack()
+    runes = {row["id"]: row for row in rules["socketables"]}
+    for rune_id, slots, tag, count in (
+        ("katlas-gloom", {"gloves"}, "decay", 23),
+        ("kolrs-hunt", {"gloves"}, "marksman", 28),
+        ("uhtreds-sidereus", {"boots"}, "chronomancy", 17),
+        ("voranas-carnage", {"helmet"}, "berserking", 30),
+        ("medveds-tending", {"body armour"}, "soul", 21),
+        ("thruds-might", {"weapon", "caster"}, "destruction", 7),
+    ):
+        rune = runes[rune_id]
+        assert rune["isSocketBound"]
+        assert {
+            slot: effects.get("addsTags")
+            for slot, effects in rune["statsBySlot"].items()
+        } == {slot: [tag] for slot in slots}
+        assert all(tag not in b["tags"] for b in rules["bases"])
+        mods = [
+            m
+            for m in rules["mods"]
+            if [tag, 1] in m["spawnWeights"] and not m["essenceOnly"]
+        ]
+        assert len(mods) == count, rune_id
+        assert all(m["domain"] == "item" for m in mods)
+        assert {m.get("warpingTag") for m in mods} == {tag}
+        if tag == "decay":
+            assert sorted(m["level"] for m in mods) == [45] * 12 + [75] * 11
+            assert sum(m["affixType"] == "Prefix" for m in mods) == 10
+
+    # 첫 일치가 0인 경우 뒤의 영향력 태그로 되살릴 수 없다.
+    mods_by_id = {m["id"]: m for m in rules["mods"]}
+    mana = mods_by_id["DestructionInfluenceManaModifierEffect"]["spawnWeights"]
+    assert pack_rules.spawn_weight(mana, {"crossbow", "destruction"}) == 0
+    assert pack_rules.spawn_weight(mana, {"bow", "destruction"}) == 1
+    armour = mods_by_id["SoulInfluenceSpiritDefencesHybridArmour"]["spawnWeights"]
+    assert pack_rules.spawn_weight(armour, {"dex_armour", "soul"}) == 0
+    assert pack_rules.spawn_weight(armour, {"str_armour", "soul"}) == 1
+
+
+def test_serles_triumph_increases_both_suffix_and_total_limits() -> None:
+    rune = next(r for r in _pack()["socketables"] if r["id"] == "serles-triumph")
+    assert rune["isSocketBound"] and rune["limit"]["count"] == 1
+    assert rune["statsBySlot"].keys() == {"armour", "weapon", "caster"}
+    for effects in rune["statsBySlot"].values():
+        assert effects["maxSuffixesDelta"] == effects["maxModsDelta"] == 1
+        assert "addsTags" not in effects
 
 
 def test_genesis_tags_are_added_to_rings_and_belts_only() -> None:
@@ -318,6 +376,13 @@ def test_mod_lines_render_to_pob2_text() -> None:
             continue
         compared += 1
         ours = _rendered(mod["lines"])
+        if mod["id"] == "BerserkInfluenceRageLossDelay1":
+            # PoB는 최솟값의 단수형만 출력한다. 클라이언트는 1000~2000ms를 초로 표시한다.
+            (line,) = mod["lines"]
+            (single,) = line["fixedTexts"]
+            assert single["values"] == [1] and [single["en"]] == theirs["lines"]
+            assert ours == ["Inherent Rage loss starts (1-2) seconds later"]
+            continue
         if mod["id"] in _KNOWN_MOD_TEXT_DIFFERENCES:
             assert ours != theirs["lines"], f"{mod['id']}: 이제 같다면 예외에서 빼세요"
             continue

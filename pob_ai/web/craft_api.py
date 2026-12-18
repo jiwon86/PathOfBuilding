@@ -161,6 +161,19 @@ def _shape(text: str) -> str:
     return _DIGITS.sub("#", _ROLL.sub("0", _PLACEHOLDER.sub("0", _key(text))))
 
 
+def _mod_shapes(mod: dict[str, Any], lang: str) -> set[str]:
+    return {
+        _shape(line)
+        for spec in mod["lines"]
+        for form in (spec, *spec.get("fixedTexts", ()))
+        for line in (form.get(lang) or "").splitlines()
+    }
+
+
+def _tier_series(mod: dict[str, Any]) -> tuple[str, str, str, str]:
+    return mod["domain"], mod["affixType"], mod["group"], mod.get("warpingTag", "")
+
+
 def _rounded(value: float, decimals: int) -> float:
     # PoB ItemTools.applyRange는 정확히 절반인 정수도 위로 반올림한다.
     scale = 10**decimals
@@ -235,13 +248,18 @@ def _pattern(template: str) -> tuple[re.Pattern[str], list[int]]:
 
 
 def _match_line(
-    rule: dict[str, Any], line: _Line, template: str
+    rule: dict[str, Any], line: _Line, template: str, lang: str
 ) -> dict[int, float] | None:
     ranges = rule["ranges"]
     decimals = rule.get("decimals") or [0] * len(ranges)
     pattern, indices = _pattern(template)
-    match = pattern.fullmatch(_key(line.text))
+    text = _key(line.text)
+    match = pattern.fullmatch(text)
     if not match:
+        # 특정 수치에서만 문구가 바뀐다(예: 1 second / 2 seconds).
+        for fixed in rule.get("fixedTexts", ()):
+            if fixed.get(lang) and _key(fixed[lang]) == text:
+                return dict(enumerate(fixed["values"]))
         return None
     values: dict[int, float] = {}
     for pos, (i, raw) in enumerate(zip(indices, match.groups())):
@@ -361,16 +379,14 @@ class CraftRules:
             for family, choices in essence.get("outcomesByClass", {}).items():
                 self.essence_mods[family].update(entry["mod"] for entry in choices)
         self.by_line: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
-        self.tiers: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        self.tiers: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(
+            list
+        )
         for mod in self.mods.values():
             if not mod.get("essenceOnly"):
-                self.tiers[mod["domain"], mod["affixType"], mod["group"]].append(mod)
+                self.tiers[_tier_series(mod)].append(mod)
             for lang in _LANGS:
-                for shape in {
-                    _shape(line)
-                    for spec in mod["lines"]
-                    for line in (spec.get(lang) or "").splitlines()
-                }:
+                for shape in _mod_shapes(mod, lang):
                     self.by_line[shape].append((mod, lang))
 
     def tier(self, base: dict[str, Any], mod: dict[str, Any]) -> int | None:
@@ -380,7 +396,7 @@ class CraftRules:
             return None
         higher = [
             other
-            for other in self.tiers[mod["domain"], mod["affixType"], mod["group"]]
+            for other in self.tiers[_tier_series(mod)]
             if other["level"] > mod["level"]
         ]
         levels = {other["level"] for other in higher}
@@ -500,7 +516,7 @@ def _matches(
         block: dict[int, float] = {}
         for template in spec[lang].splitlines():
             for i, line in enumerate(remaining):
-                if (row := _match_line(spec, line, template)) is not None:
+                if (row := _match_line(spec, line, template, lang)) is not None:
                     block.update(row)
                     remaining.pop(i)
                     break
@@ -573,6 +589,7 @@ class _Import:
         ):
             base_name = self.rows.pop(0)
         self.runes: list[str | None] = []
+        self.rune_sources: dict[int, _Line] = {}
         self.rune_lines: list[_Line] = []
         self.implicit_lines: list[_Line] = []
         self.implicits: list[dict[str, Any]] = []
@@ -590,7 +607,6 @@ class _Import:
             self.implicit_lines,
             self.grants,
         )
-        self._native_affixes(native_lines)
         ilvl = re.search(
             r"^(?:Item Level|아이템 레벨)[ \t]*:[ \t]*(.*)$", text, re.M | re.I
         )
@@ -624,14 +640,24 @@ class _Import:
         if not self.runes:
             for name in equipped.get("runes") or ():
                 self._rune(name or "None")
+        # PoB 접사 ID도 장착된 룬으로 열리는 속성인지 먼저 확인해야 한다.
+        self._socketables()
+        self._native_affixes(native_lines)
 
-    def _rune(self, name: str, position: int | None = None) -> None:
+    def _rune(
+        self, name: str, position: int | None = None, *, source: int | None = None
+    ) -> None:
         pos = position if position is not None else len(self.runes)
         if not 0 <= pos < 16:
             raise CraftImportError("룬 홈 번호가 유효하지 않습니다")
         self.runes.extend([None] * (pos + 1 - len(self.runes)))
         if name not in ("None", "없음"):
             self.runes[pos] = self.rules.runes.get(_key(name), name)
+            self.rune_sources[pos] = (
+                _Line(self.rows[source], name, position=source)
+                if source is not None
+                else _Line(name, name, position=len(self.rows) + pos)
+            )
 
     def _scan(self) -> list[_Line]:
         native_lines = []
@@ -655,7 +681,9 @@ class _Import:
                 group = _Group(special=True)
                 continue
             if rune := _RUNE.fullmatch(raw):
-                self._rune(rune[2], int(rune[1]) - 1 if rune[1] else None)
+                self._rune(
+                    rune[2], int(rune[1]) - 1 if rune[1] else None, source=position
+                )
                 continue
             if affix := re.fullmatch(r"(Prefix|Suffix):\s*(.+)", raw):
                 native, _ = _split_line(affix[2])
@@ -731,11 +759,7 @@ class _Import:
                 self._lock(native)
                 continue
             self.native[key] = native
-            shapes.update(
-                (native.side, _shape(line))
-                for spec in rule["lines"]
-                for line in spec["en"].splitlines()
-            )
+            shapes.update((native.side, shape) for shape in _mod_shapes(rule, "en"))
         # PoB는 같은 스탯의 수치를 더해 {prefix}/{suffix} 행으로 표시한다.
         # 실제 접사는 Prefix:/Suffix: 원본에서 각각 한 번씩 복원한다.
         for group in self.groups:
@@ -787,22 +811,29 @@ class _Import:
     def _socketables(self) -> None:
         # 고급 복사도 룬 이름 없이 효과만 제공하는 경우가 있다. 해당 부위의
         # 효과 묶음 전체가 유일하게 일치할 때만 룬으로 역변환한다.
-        if self.rune_lines:
+        if self.rune_lines or any(self.runes):
             # 이름이 이미 있는 PoB 원문에서도 미식별 효과까지 버리면 안 된다.
             named = set(self.runes) - {None}
-            slots = [
-                *self.base.get("augmentTypes", ()),
+            slots = self.base.get("augmentTypes") or [
                 self.base["itemClass"].casefold(),
                 self.base["slotGroup"].casefold(),
             ]
             effects: dict[tuple[str, ...], set[str]] = defaultdict(set)
             bonded: dict[str, list[str]] = defaultdict(list)
+            tags_by_rune: dict[str, list[str]] = {}
             for row in self.rules.socketables:
                 if named and row["id"] not in named:
                     continue
                 by_slot = row.get("statsBySlot", {})
                 bundle = next((by_slot[key] for key in slots if key in by_slot), None)
+                if not bundle and row.get("isSocketBound") and row["id"] in named:
+                    for pos, rune_id in enumerate(self.runes):
+                        if rune_id == row["id"]:
+                            self._lock(self.rune_sources[pos])
+                            self.runes[pos] = None
                 if bundle:
+                    if tags := bundle.get("addsTags"):
+                        tags_by_rune[row["id"]] = tags
                     for lang in _LANGS:
                         if lines := bundle.get(lang):
                             effects[tuple(map(_key, lines))].add(row["id"])
@@ -845,6 +876,15 @@ class _Import:
                     expected[effect] -= 1
                 else:
                     self._lock(line)
+            # 같은 베이스를 쓰는 다음 반입에는 이번 장비의 룬 태그가 남지 않는다.
+            added = [
+                tag
+                for rune_id in self.runes
+                if rune_id
+                for tag in tags_by_rune.get(rune_id, ())
+            ]
+            if added:
+                self.base = {**self.base, "tags": [*self.base["tags"], *added]}
         self.sockets = max(self.sockets, len(self.runes))
         if self.sockets > 16:
             raise CraftImportError("룬 홈 개수가 유효하지 않습니다")
@@ -967,7 +1007,6 @@ class _Import:
             )
 
     def result(self) -> dict[str, Any]:
-        self._socketables()
         self._implicits()
         self._explicit()
         if self.locked:

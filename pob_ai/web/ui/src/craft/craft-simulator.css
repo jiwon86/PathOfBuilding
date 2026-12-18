@@ -1216,6 +1216,33 @@ select.craft-sim-select option {
   border: 1px solid rgba(52, 211, 153, 0.56);
 }
 
+/* 왜곡 영향력 룬(카틀라·콜르·우트레드·보라나·스루드·메드베드) 개방 속성 강조 */
+.craft-affix-row.is-warping {
+  border-color: rgba(192, 132, 252, 0.44);
+  border-left-color: #c084fc;
+  background: rgba(46, 20, 68, 0.3);
+}
+
+.craft-affix-row.is-warping .craft-affix-lines {
+  color: #e9d5ff;
+}
+
+.craft-affix-pill.is-warping {
+  color: #f3e8ff;
+  background: rgba(126, 34, 206, 0.46);
+  border: 1px solid rgba(192, 132, 252, 0.62);
+}
+
+.craft-ledger-item.is-warping-pool-row {
+  border: 1px solid rgba(192, 132, 252, 0.32);
+  background: rgba(46, 20, 68, 0.24);
+}
+
+.craft-catalog-row.is-warping-rune {
+  border-color: rgba(192, 132, 252, 0.44);
+  background: rgba(34, 18, 52, 0.55);
+}
+
 /* 영혼의 우물(Well of Souls) 3지선다 공개 패널 */
 .craft-well-of-souls {
   border-radius: 7px;

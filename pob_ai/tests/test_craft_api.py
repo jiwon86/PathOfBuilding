@@ -14,6 +14,7 @@ from starlette.testclient import TestClient
 
 from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.web import create_app, economy_service
+from pob_ai.web.craft_api import CraftRulesStore
 from pob_ai.web.http_policy import PublicCacheHeaders
 
 from .test_compare_slots import _artwork
@@ -445,6 +446,112 @@ Grants Skill: Level 12 Purity of Fire""",
             sceptre["item"]["lockedLines"][0]["line"]
             == "Grants Skill: Level 12 Purity of Fire"
         )
+
+
+def test_warping_runes_enable_only_their_own_equipment_affixes(tmp_path: Path) -> None:
+    gloves = "Rarity: Rare\nTest\nTorn Gloves\nSockets: S\nItem Level: 82\n"
+    line = "28(20-34)% increased Ignite Magnitude"
+    affix = '{ Prefix Modifier "Katla\'s" (Tier: 2) }\n' + line
+    with TestClient(create_app(session_store_dir=tmp_path / "sessions")) as client:
+        for raw in (
+            gloves + "Can roll Decay modifiers (rune)\n" + affix,
+            "희귀도: 희귀\n장갑\n찢긴 장갑\n홈: S\n아이템 레벨: 82\n"
+            "{ 룬 속성 }\n부패 속성 부여 가능\n"
+            "결속됨: 플레이어에게 적용되는 비-피해 상태 이상 효과 25% 감소\n"
+            "{ 접두어 속성 부여 }\n점화 강도 28(20-34)% 증가",
+            gloves
+            + "Rune 1: Katla's Gloom\nPrefix: {range:0.57}DecayInfluenceIgniteMagnitude1",
+        ):
+            result = _import(client, raw)
+            assert result["confidence"] == "exact", result["warnings"]
+            item = result["item"]
+            assert item["runes"] == ["katlas-gloom"] and not item["lockedLines"]
+            (mod,) = item["mods"]
+            assert mod["modId"] == "DecayInfluenceIgniteMagnitude1"
+            assert mod["values"] == [28] and mod["affixType"] == "Prefix"
+
+        # Reuse the same cached base after Katla's Gloom. Other gloves stay untagged.
+        for marker in ("", "Can roll Marksman modifiers (rune)\n"):
+            result = _import(client, gloves + marker + affix)
+            assert result["confidence"] == "ambiguous"
+            assert not result["item"]["mods"]
+            assert result["item"]["lockedLines"][0]["line"] == line
+
+        wrong = _import(
+            client,
+            gloves.replace("Torn Gloves", "Warmonger Bow")
+            + "Rune 1: Katla's Gloom\n"
+            + affix,
+        )["item"]
+        assert wrong["runes"] == [None] and not wrong["mods"]
+        assert [line["line"] for line in wrong["lockedLines"]] == [
+            "Rune 1: Katla's Gloom",
+            line,
+        ]
+
+        serle = _import(
+            client,
+            gloves + "+1 Suffix Modifier allowed (rune)\n"
+            "{suffix}+22% to Fire Resistance\n{suffix}+23% to Cold Resistance\n"
+            "{suffix}+24% to Lightning Resistance\n{suffix}+17% to Chaos Resistance",
+        )["item"]
+        assert serle["runes"] == ["serles-triumph"] and not serle["lockedLines"]
+        assert [m["affixType"] for m in serle["mods"]] == ["Suffix"] * 4
+
+
+def test_warping_and_ordinary_glove_tiers_are_independent() -> None:
+    rules = CraftRulesStore().load("poe2")
+    assert rules is not None
+    gloves = (
+        "Rarity: Rare\nTest\nTorn Gloves\nItem Level: 82\n"
+        "Can roll Marksman modifiers (rune)\n"
+    )
+    for header, roll, expected in (
+        ('"of Ruin" (Tier: 1)', "32(30-34)", "CriticalStrikeChance5"),
+        ('"of the Hunt" (Tier: 3)', "20(16-21)", "MarksmanInfluenceCriticalHitChance1"),
+    ):
+        raw = (
+            gloves
+            + f"{{ Suffix Modifier {header} }}\n{roll}% increased Critical Hit Chance"
+        )
+        result = rules.import_item(raw)
+        assert result["confidence"] == "exact", result["warnings"]
+        assert [m["modId"] for m in result["item"]["mods"]] == [expected]
+    ambiguous = "32% increased Critical Hit Chance"
+    item = rules.import_item(gloves + ambiguous)["item"]
+    assert not item["mods"] and item["lockedLines"][0]["line"] == ambiguous
+
+
+def test_warping_rage_delay_recognizes_singular_roll() -> None:
+    rules = CraftRulesStore().load("poe2")
+    assert rules is not None
+    raw = (
+        "Rarity: Rare\nTest\nRusted Greathelm\nItem Level: 82\n"
+        "Can roll Berserking modifiers (rune)\n"
+        '{ Suffix Modifier "of the Berserker" (Tier: 2) }\n'
+        "Inherent Rage loss starts 1 second later"
+    )
+    result = rules.import_item(raw)
+    assert result["confidence"] == "exact"
+    (mod,) = result["item"]["mods"]
+    assert mod["modId"] == "BerserkInfluenceRageLossDelay1" and mod["values"] == [1]
+
+
+def test_equipped_rune_tags_apply_to_native_affix_ids() -> None:
+    rules = CraftRulesStore().load("poe2")
+    assert rules is not None
+    raw = (
+        "Rarity: Rare\nTest\nTorn Gloves\nItem Level: 82\n"
+        "Prefix: {range:1}DecayInfluenceIgniteMagnitude1"
+    )
+    item = rules.import_item(
+        raw, equipped={"runes": ["Katla's Gloom"], "runeSockets": 1}
+    )["item"]
+    assert item["runes"] == ["katlas-gloom"] and not item["lockedLines"]
+    assert item["mods"][0]["values"] == [34]
+    missing = rules.import_item(raw)["item"]
+    assert not missing["mods"]
+    assert missing["lockedLines"][0]["line"] == raw.splitlines()[-1]
 
 
 def test_invalid_bundle_is_not_mistaken_for_bad_input_or_absent_game(

@@ -26,6 +26,7 @@ import type {
   CraftRulesBundle,
   CraftSimRarity,
   CraftSocketableDef,
+  CraftSocketableStatLines,
   CraftSpendEntry,
   CraftStatLineSpec,
   CraftTargetCondition,
@@ -42,7 +43,9 @@ export interface CompiledCraftRules {
   essenceById: Map<string, CraftEssenceDef>;
   socketableById: Map<string, CraftSocketableDef>;
   socketableByName: Map<string, CraftSocketableDef>;
-  /** 베이스별 자연 등장 접사의 로컬 티어 캐시 (예: 반지 생명력 T1~T8 vs 갑옷 T1~T12) */
+  /** 왜곡 영향력 룬(카틀라·콜르·우트레드·보라나·스루드·메드베드 등)이 부여할 수 있는 스폰 태그 집합 */
+  warpingTags: ReadonlySet<string>;
+  /** 베이스(+장착 룬 추가 태그)별 자연 등장 접사의 로컬 티어 캐시 */
   baseTierCache: Map<string, Map<string, { tier: number; totalTiers: number }>>;
 }
 
@@ -114,10 +117,16 @@ export function compileCraftRules(bundle: CraftRulesBundle): CompiledCraftRules 
 
   const socketableById = new Map<string, CraftSocketableDef>();
   const socketableByName = new Map<string, CraftSocketableDef>();
+  const warpingTags = new Set<string>();
   for (const s of bundle.socketables) {
     socketableById.set(s.id, s);
     socketableByName.set(s.name.toLowerCase(), s);
     if (s.nameKo) socketableByName.set(s.nameKo.toLowerCase(), s);
+    for (const slotSpec of Object.values(s.statsBySlot ?? {})) {
+      for (const tag of slotSpec?.addsTags ?? []) {
+        if (tag) warpingTags.add(tag.toLowerCase());
+      }
+    }
   }
 
   return {
@@ -131,6 +140,7 @@ export function compileCraftRules(bundle: CraftRulesBundle): CompiledCraftRules 
     essenceById,
     socketableById,
     socketableByName,
+    warpingTags,
     baseTierCache: new Map(),
   };
 }
@@ -200,26 +210,143 @@ function domainPoolForBase(compiled: CompiledCraftRules, base: CraftBaseDef): Cr
   return compiled.modsByDomain.get(domain) ?? [];
 }
 
-/** 인게임 Ctrl+Alt+C 기준 해당 베이스에서 실제 등장 가능한 접사들만의 로컬 (tier, totalTiers)를 반환한다 */
+/** 왜곡 영향력 룬으로 개방되는 접사의 영향력 태그(decay/chronomancy/marksman/berserking/destruction/soul 등)를 판별한다 */
+export function getModWarpingInfluenceTag(
+  compiled: CompiledCraftRules,
+  mod: CraftModDef,
+): string | null {
+  if (mod.warpingTag) {
+    return mod.warpingTag.toLowerCase();
+  }
+  if (compiled.warpingTags.size === 0) return null;
+  for (const [tag, weight] of mod.spawnWeights) {
+    if (weight <= 0) continue;
+    const lower = tag.toLowerCase();
+    if (compiled.warpingTags.has(lower)) {
+      return lower;
+    }
+  }
+  return null;
+}
+
+export interface SocketedCraftEffects {
+  extraTags: string[];
+  maxPrefixesDelta: number;
+  maxSuffixesDelta: number;
+  maxModsDelta: number;
+  activeSocketables: CraftSocketableDef[];
+}
+
+/** 현재 아이템에 장착된 룬/영혼 핵이 부여하는 추가 제작 태그와 접사 최대치 증감을 합산한다 */
+export function getSocketedCraftEffects(
+  compiled: CompiledCraftRules,
+  item: CraftItemState,
+): SocketedCraftEffects {
+  const base = compiled.baseById.get(item.baseId);
+  if (!base || item.sockets <= 0 || item.runes.length === 0) {
+    return {
+      extraTags: [],
+      maxPrefixesDelta: 0,
+      maxSuffixesDelta: 0,
+      maxModsDelta: 0,
+      activeSocketables: [],
+    };
+  }
+  const extraTags: string[] = [];
+  const seenTags = new Set<string>();
+  const activeSocketables: CraftSocketableDef[] = [];
+  let maxPrefixesDelta = 0;
+  let maxSuffixesDelta = 0;
+  let maxModsDelta = 0;
+
+  const limit = Math.min(item.sockets, item.runes.length);
+  for (let i = 0; i < limit; i += 1) {
+    const runeId = item.runes[i];
+    if (!runeId) continue;
+    const sock = compiled.socketableById.get(runeId);
+    if (!sock) continue;
+    const matchedEntries = resolveSocketableEntriesForBase(sock, base);
+    if (matchedEntries.length === 0) continue;
+    activeSocketables.push(sock);
+
+    // 같은 소켓의 1개 룬이 여러 augmentTypes 키에 걸쳐 중복 계상되지 않도록 소켓 단위로 취합한다.
+    let sockPrefixDelta = 0;
+    let sockSuffixDelta = 0;
+    let sockModDelta: number | null = null;
+    for (const entry of matchedEntries) {
+      for (const rawTag of entry.addsTags ?? []) {
+        const lower = rawTag.toLowerCase();
+        if (lower && !seenTags.has(lower)) {
+          seenTags.add(lower);
+          extraTags.push(lower);
+        }
+      }
+      if (typeof entry.maxPrefixesDelta === "number" && entry.maxPrefixesDelta !== 0) {
+        sockPrefixDelta = entry.maxPrefixesDelta;
+      }
+      if (typeof entry.maxSuffixesDelta === "number" && entry.maxSuffixesDelta !== 0) {
+        sockSuffixDelta = entry.maxSuffixesDelta;
+      }
+      if (typeof entry.maxModsDelta === "number") {
+        sockModDelta = entry.maxModsDelta;
+      }
+    }
+    maxPrefixesDelta += sockPrefixDelta;
+    maxSuffixesDelta += sockSuffixDelta;
+    maxModsDelta += sockModDelta ?? (sockPrefixDelta + sockSuffixDelta);
+  }
+
+  return {
+    extraTags,
+    maxPrefixesDelta,
+    maxSuffixesDelta,
+    maxModsDelta,
+    activeSocketables,
+  };
+}
+
+/** 현재 아이템에 장착된 룬/영혼 핵으로 추가된 제작 스폰 태그 목록을 반환한다 */
+export function getSocketedExtraTags(
+  compiled: CompiledCraftRules,
+  item: CraftItemState,
+): string[] {
+  return getSocketedCraftEffects(compiled, item).extraTags;
+}
+
+/** 인게임 Ctrl+Alt+C 기준 해당 베이스(+장착 룬 추가 태그)에서 실제 등장 가능한 접사들만의 로컬 (tier, totalTiers)를 반환한다 */
 export function resolveBaseModTier(
   compiled: CompiledCraftRules,
   base: CraftBaseDef | undefined,
   mod: CraftModDef,
+  extraTags?: readonly string[],
 ): { tier: number | null; totalTiers: number | null } {
   if (mod.essenceOnly) return { tier: null, totalTiers: null };
   if (!base) return { tier: mod.tier, totalTiers: mod.totalTiers };
 
-  let tierMap = compiled.baseTierCache.get(base.id);
+  const modWarpTag = getModWarpingInfluenceTag(compiled, mod);
+  const tagSet = new Set<string>();
+  for (const t of extraTags ?? []) {
+    if (t) tagSet.add(t.toLowerCase());
+  }
+  if (modWarpTag) {
+    tagSet.add(modWarpTag);
+  }
+  const effectiveExtraTags = tagSet.size > 0 ? [...tagSet].sort() : [];
+  const cacheKey = effectiveExtraTags.length > 0 ? `${base.id}|${effectiveExtraTags.join(",")}` : base.id;
+
+  let tierMap = compiled.baseTierCache.get(cacheKey);
   if (!tierMap) {
     tierMap = new Map();
     const pool = domainPoolForBase(compiled, base);
-    const eligibleNatural: CraftModDef[] = [];
+    const eligibleNatural: Array<{ mod: CraftModDef; seriesKey: string }> = [];
     const levelsBySeries = new Map<string, Set<number>>();
     for (const m of pool) {
       if (m.essenceOnly) continue;
-      if (resolveModSpawnWeight(m, base) <= 0) continue;
-      eligibleNatural.push(m);
-      const seriesKey = `${m.affixType}:${(m.group || "").toLowerCase()}`;
+      if (resolveModSpawnWeight(m, base, effectiveExtraTags) <= 0) continue;
+      // 왜곡 영향력 모드는 동일 group을 공유하는 일반 모드(예: 장갑 치명타 확률)와 별도 티어 사다리로 계산한다.
+      const warpSeries = getModWarpingInfluenceTag(compiled, m) ?? "";
+      const seriesKey = `${m.affixType}:${(m.group || "").toLowerCase()}:${warpSeries}`;
+      eligibleNatural.push({ mod: m, seriesKey });
       let set = levelsBySeries.get(seriesKey);
       if (!set) {
         set = new Set<number>();
@@ -234,8 +361,7 @@ export function resolveBaseModTier(
         [...set].sort((a, b) => b - a),
       );
     }
-    for (const m of eligibleNatural) {
-      const seriesKey = `${m.affixType}:${(m.group || "").toLowerCase()}`;
+    for (const { mod: m, seriesKey } of eligibleNatural) {
       const sorted = sortedBySeries.get(seriesKey);
       if (sorted && sorted.length > 0) {
         tierMap.set(m.id, {
@@ -244,7 +370,7 @@ export function resolveBaseModTier(
         });
       }
     }
-    compiled.baseTierCache.set(base.id, tierMap);
+    compiled.baseTierCache.set(cacheKey, tierMap);
   }
 
   const found = tierMap.get(mod.id);
@@ -255,18 +381,22 @@ export function resolveBaseModTier(
 export function getAffixLimits(
   base: CraftBaseDef,
   rarity: CraftSimRarity,
-): { maxPrefixes: number; maxSuffixes: number } {
-  if (rarity === "NORMAL") return { maxPrefixes: 0, maxSuffixes: 0 };
-  if (rarity === "MAGIC") {
-    return {
-      maxPrefixes: base.maxPrefixes?.MAGIC ?? 1,
-      maxSuffixes: base.maxSuffixes?.MAGIC ?? 1,
-    };
-  }
-  return {
-    maxPrefixes: base.maxPrefixes?.RARE ?? 3,
-    maxSuffixes: base.maxSuffixes?.RARE ?? 3,
-  };
+  item?: CraftItemState,
+  compiled?: CompiledCraftRules,
+): { maxPrefixes: number; maxSuffixes: number; maxTotal: number } {
+  if (rarity === "NORMAL") return { maxPrefixes: 0, maxSuffixes: 0, maxTotal: 0 };
+  const baseMaxPrefixes =
+    rarity === "MAGIC" ? (base.maxPrefixes?.MAGIC ?? 1) : (base.maxPrefixes?.RARE ?? 3);
+  const baseMaxSuffixes =
+    rarity === "MAGIC" ? (base.maxSuffixes?.MAGIC ?? 1) : (base.maxSuffixes?.RARE ?? 3);
+  const deltas =
+    item && compiled
+      ? getSocketedCraftEffects(compiled, item)
+      : { maxPrefixesDelta: 0, maxSuffixesDelta: 0, maxModsDelta: 0 };
+  const maxPrefixes = Math.max(0, baseMaxPrefixes + deltas.maxPrefixesDelta);
+  const maxSuffixes = Math.max(0, baseMaxSuffixes + deltas.maxSuffixesDelta);
+  const maxTotal = Math.max(0, baseMaxPrefixes + baseMaxSuffixes + deltas.maxModsDelta);
+  return { maxPrefixes, maxSuffixes, maxTotal };
 }
 
 export function countItemAffixes(item: CraftItemState): { prefixes: number; suffixes: number } {
@@ -522,7 +652,8 @@ export function getEligibleCandidateMods(
   if (!base) return { candidates: [], totalWeight: 0, bestTier: null, worstTier: null };
 
   const effectiveRarity = query.targetRarity ?? item.rarity;
-  const limits = getAffixLimits(base, effectiveRarity);
+  const limits = getAffixLimits(base, effectiveRarity, item, compiled);
+  const socketedExtraTags = getSocketedExtraTags(compiled, item);
   const activeMods = query.ignoringModUids
     ? item.mods.filter((m) => !query.ignoringModUids!.has(m.uid))
     : item.mods;
@@ -552,8 +683,9 @@ export function getEligibleCandidateMods(
     else suffixes += 1;
   }
 
-  const canAddPrefix = prefixes < limits.maxPrefixes && (!query.side || query.side === "Prefix");
-  const canAddSuffix = suffixes < limits.maxSuffixes && (!query.side || query.side === "Suffix");
+  const hasTotalRoom = prefixes + suffixes < limits.maxTotal;
+  const canAddPrefix = hasTotalRoom && prefixes < limits.maxPrefixes && (!query.side || query.side === "Prefix");
+  const canAddSuffix = hasTotalRoom && suffixes < limits.maxSuffixes && (!query.side || query.side === "Suffix");
   if (!canAddPrefix && !canAddSuffix) {
     return { candidates: [], totalWeight: 0, bestTier: null, worstTier: null };
   }
@@ -577,12 +709,12 @@ export function getEligibleCandidateMods(
     if (mod.families?.some((f) => f && usedFamilies.has(f.toLowerCase()))) continue;
     if (reqTag && !mod.tags.some((t) => t.toLowerCase() === reqTag)) continue;
 
-    const weight = resolveModSpawnWeight(mod, base);
+    const weight = resolveModSpawnWeight(mod, base, socketedExtraTags);
     if (weight <= 0) continue;
 
     candidates.push({ mod, weight });
     totalWeight += weight;
-    const localTier = resolveBaseModTier(compiled, base, mod).tier;
+    const localTier = resolveBaseModTier(compiled, base, mod, socketedExtraTags).tier;
     if (typeof localTier === "number") {
       bestTier = bestTier === null ? localTier : Math.min(bestTier, localTier);
       worstTier = worstTier === null ? localTier : Math.max(worstTier, localTier);
@@ -629,6 +761,11 @@ export function getDesecrationCandidateMods(
   const combinedPool = [...desecPool, ...normalPool];
   const minLvl = Math.max(1, opts.minModLevel ?? 1);
   const factionKey = opts.factionTag?.toLowerCase() ?? null;
+  const socketedExtraTags = getSocketedExtraTags(compiled, item);
+  const mergedExtraTags =
+    socketedExtraTags.length > 0
+      ? [...socketedExtraTags, ...(opts.extraTags ?? [])]
+      : opts.extraTags;
 
   const candidates: CandidateModEntry[] = [];
   let totalWeight = 0;
@@ -653,12 +790,12 @@ export function getDesecrationCandidateMods(
       if (!matchesFaction) continue;
     }
 
-    const weight = resolveModSpawnWeight(mod, base, opts.extraTags);
+    const weight = resolveModSpawnWeight(mod, base, mergedExtraTags);
     if (weight <= 0) continue;
 
     candidates.push({ mod, weight });
     totalWeight += weight;
-    const localTier = resolveBaseModTier(compiled, base, mod).tier;
+    const localTier = resolveBaseModTier(compiled, base, mod, mergedExtraTags).tier;
     if (typeof localTier === "number") {
       bestTier = bestTier === null ? localTier : Math.min(bestTier, localTier);
       worstTier = worstTier === null ? localTier : Math.max(worstTier, localTier);
@@ -884,23 +1021,74 @@ function rollAndAppendMod(
 function resolveSocketSlotCategory(base: CraftBaseDef): string[] {
   const ic = base.itemClass.toLowerCase();
   const sg = base.slotGroup.toLowerCase();
-  const keys: string[] = [ic, sg];
-  if (sg === "weapon" || ["bow", "crossbow", "wand", "sceptre", "staff", "quarterstaff", "spear", "flail", "dagger", "claw"].some((w) => ic.includes(w) || ic.includes("sword") || ic.includes("axe") || ic.includes("mace"))) {
-    if (ic.includes("wand") || ic.includes("staff") && !ic.includes("quarter")) {
-      keys.push("caster", "wand", "staff");
-    }
-    if (ic.includes("sceptre")) keys.push("sceptre", "caster");
-    if (ic.includes("bow") && !ic.includes("cross")) keys.push("bow");
-    if (ic.includes("crossbow")) keys.push("crossbow");
-    keys.push("martial weapon", "weapon");
-  } else if (["helmet", "body", "gloves", "boots", "offhand"].includes(sg)) {
-    if (ic.includes("shield") || ic.includes("buckler")) keys.push("shield", "armour");
-    else if (ic.includes("focus")) keys.push("focus", "caster", "armour");
+  const keys: string[] = [ic];
+  if (sg === "body") keys.push("body armour", "armour");
+  else if (["helmet", "gloves", "boots"].includes(sg)) keys.push(sg, "armour");
+  else if (sg === "offhand") {
+    if (ic.includes("buckler")) keys.push("buckler", "shield", "armour");
+    else if (ic.includes("shield")) keys.push("shield", "armour");
+    else if (ic.includes("focus")) keys.push("focus", "armour");
     else if (ic.includes("quiver")) keys.push("quiver");
-    else keys.push(sg, "body armour", "armour");
+  } else if (
+    sg === "weapon" ||
+    ["bow", "crossbow", "wand", "sceptre", "staff", "quarterstaff", "spear", "flail", "dagger", "claw", "talisman"].some(
+      (w) => ic.includes(w) || ic.includes("sword") || ic.includes("axe") || ic.includes("mace"),
+    )
+  ) {
+    if (ic.includes("wand") || (ic.includes("staff") && !ic.includes("quarter")) || ic.includes("sceptre")) {
+      keys.push("caster");
+    } else {
+      if (ic.includes("sword")) keys.push("sword");
+      keys.push("weapon");
+    }
   }
-  keys.push("default", "all");
-  return keys;
+  return [...new Set(keys)];
+}
+
+/** 베이스 장비의 공식 augmentTypes에 정확히 일치하는 룬/영혼 핵 슬롯 효과 블록만 반환한다 */
+export function resolveSocketableEntriesForBase(
+  socketable: CraftSocketableDef,
+  base: CraftBaseDef,
+): CraftSocketableStatLines[] {
+  const entries = Object.entries(socketable.statsBySlot ?? {});
+  if (entries.length === 0) return [];
+
+  // 장신구 장착 불가 룬은 반지·목걸이·허리띠에 절대 매칭하지 않는다.
+  const sg = base.slotGroup.toLowerCase();
+  if (
+    socketable.canSocketInJewellery === false &&
+    (sg === "ring" || sg === "amulet" || sg === "belt")
+  ) {
+    return [];
+  }
+
+  const matched: CraftSocketableStatLines[] = [];
+  const seenKeys = new Set<string>();
+  const pushKey = (targetKey: string) => {
+    const lower = targetKey.toLowerCase();
+    if (seenKeys.has(lower)) return;
+    const hit = entries.find(([k]) => k.toLowerCase() === lower);
+    if (hit) {
+      seenKeys.add(lower);
+      matched.push(hit[1]);
+    }
+  };
+
+  if (base.augmentTypes && base.augmentTypes.length > 0) {
+    for (const augKey of base.augmentTypes) {
+      pushKey(augKey);
+    }
+    // 한손 검/양손 검은 공식 SoulCoreStatCategories의 'sword' 카테고리(예: 칼날의 고대 룬)도 허용한다.
+    if (base.itemClass.toLowerCase().includes("sword")) {
+      pushKey("sword");
+    }
+    return matched;
+  }
+
+  for (const key of resolveSocketSlotCategory(base)) {
+    pushKey(key);
+  }
+  return matched;
 }
 
 export function resolveSocketableLinesForBase(
@@ -908,39 +1096,21 @@ export function resolveSocketableLinesForBase(
   base: CraftBaseDef,
   lang: LocaleId,
 ): string[] {
-  const entries = Object.entries(socketable.statsBySlot ?? {});
-  if (base.augmentTypes && base.augmentTypes.length > 0) {
-    const combined: string[] = [];
-    for (const augKey of base.augmentTypes) {
-      const found = entries.find(([k]) => k.toLowerCase() === augKey.toLowerCase())?.[1];
-      if (found) {
-        const lines =
-          lang === "ko" && found.ko?.length
-            ? found.ko
-            : lang === "ja" && found.ja?.length
-              ? found.ja
-              : found.en;
-        for (const line of lines) {
-          if (!combined.includes(line)) combined.push(line);
-        }
-      }
-    }
-    if (combined.length > 0) return combined;
-  }
-  const keys = resolveSocketSlotCategory(base);
-  for (const key of keys) {
-    const found = entries.find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1];
-    if (found) {
-      if (lang === "ko" && found.ko?.length) return found.ko;
-      if (lang === "ja" && found.ja?.length) return found.ja;
-      return found.en;
+  const matched = resolveSocketableEntriesForBase(socketable, base);
+  if (matched.length === 0) return [];
+  const combined: string[] = [];
+  for (const found of matched) {
+    const lines =
+      lang === "ko" && found.ko?.length
+        ? found.ko
+        : lang === "ja" && found.ja?.length
+          ? found.ja
+          : found.en;
+    for (const line of lines) {
+      if (!combined.includes(line)) combined.push(line);
     }
   }
-  const first = entries[0]?.[1];
-  if (!first) return [];
-  if (lang === "ko" && first.ko?.length) return first.ko;
-  if (lang === "ja" && first.ja?.length) return first.ja;
-  return first.en;
+  return combined;
 }
 
 const EMPTY_DIFF: CraftModDiffSummary = {
@@ -1563,13 +1733,16 @@ export function evaluateCraftActionPreview(
               : null;
 
       if (!putrefaction) {
-        const limits = getAffixLimits(base, "RARE");
+        const limits = getAffixLimits(base, "RARE", item, compiled);
         const counts = countItemAffixes(item);
-        const sideFull = side
-          ? side === "Prefix"
-            ? counts.prefixes >= limits.maxPrefixes
-            : counts.suffixes >= limits.maxSuffixes
-          : counts.prefixes >= limits.maxPrefixes && counts.suffixes >= limits.maxSuffixes;
+        const totalFull = counts.prefixes + counts.suffixes >= limits.maxTotal;
+        const sideFull =
+          totalFull ||
+          (side
+            ? side === "Prefix"
+              ? counts.prefixes >= limits.maxPrefixes
+              : counts.suffixes >= limits.maxSuffixes
+            : counts.prefixes >= limits.maxPrefixes && counts.suffixes >= limits.maxSuffixes);
         if (sideFull) {
           const removable = findRemovableMods(compiled, item, { side });
           if (removable.length === 0) {
@@ -1654,13 +1827,14 @@ export function evaluateCraftActionPreview(
     const guaranteedId =
       ess.guaranteedModsByClass[base.itemClass] ?? ess.guaranteedModsByClass[base.slotGroup];
     const guaranteedMod = guaranteedId ? compiled.modById.get(guaranteedId) : undefined;
+    const socketedExtraTags = getSocketedExtraTags(compiled, item);
     const outcomeChoices = (
       ess.outcomesByClass?.[base.itemClass] ??
       ess.outcomesByClass?.[base.slotGroup] ??
       []
     ).filter((c) => {
       const m = compiled.modById.get(c.mod);
-      return Boolean(m && (m.essenceOnly || resolveModSpawnWeight(m, base) > 0));
+      return Boolean(m && (m.essenceOnly || resolveModSpawnWeight(m, base, socketedExtraTags) > 0));
     });
     const canFallbackByTag = !hasExplicitClassMap && Boolean(ess.categoryTag);
     if (!guaranteedMod && outcomeChoices.length === 0 && !canFallbackByTag) {
@@ -1773,6 +1947,24 @@ export function evaluateCraftActionPreview(
         worstTier: null,
       };
     }
+    const existingRuneId = item.runes[action.socketIndex];
+    if (existingRuneId) {
+      const existingSock = compiled.socketableById.get(existingRuneId);
+      if (existingSock?.isSocketBound) {
+        return {
+          canApply: false,
+          reasonKo:
+            "소켓 귀속(Socket Bound) 룬은 제거하거나 다른 룬으로 교체할 수 없습니다. (상단 되돌리기·히스토리 분기를 이용하세요)",
+          reasonEn:
+            "Socket Bound runes cannot be removed or replaced. (Use Undo or History branching)",
+          triggeredOmens: [],
+          victimModUids: [],
+          candidateCount: 0,
+          bestTier: null,
+          worstTier: null,
+        };
+      }
+    }
     if (action.socketableId) {
       const sock = compiled.socketableById.get(action.socketableId);
       if (!sock) {
@@ -1787,16 +1979,34 @@ export function evaluateCraftActionPreview(
           worstTier: null,
         };
       }
+      if (resolveSocketableEntriesForBase(sock, base).length === 0) {
+        return {
+          canApply: false,
+          reasonKo: "이 룬/영혼 핵은 현재 장비 부위에는 장착할 수 없습니다.",
+          reasonEn: "This rune/soul core cannot be socketed into this item base.",
+          triggeredOmens: [],
+          victimModUids: [],
+          candidateCount: 0,
+          bestTier: null,
+          worstTier: null,
+        };
+      }
       const limitCount = typeof sock.limit === "number" ? sock.limit : sock.limit?.count ?? null;
-      const limitGroupId = typeof sock.limit === "object" && sock.limit?.id ? sock.limit.id : null;
+      const rawLimitGroupId = typeof sock.limit === "object" && sock.limit?.id ? sock.limit.id : null;
+      // GenericLimit1은 같은 룬 ID 중복만 1개로 제한하고, AncientAugment·AldursLegacyLimit1처럼 명명된 그룹만 타 룬과 공유한다.
+      const sharedLimitGroupId =
+        rawLimitGroupId && rawLimitGroupId !== "GenericLimit1" ? rawLimitGroupId : null;
       if (limitCount && limitCount > 0) {
         const existingCount = item.runes.filter((r, idx) => {
           if (idx === action.socketIndex || !r) return false;
           if (r === sock.id) return true;
-          if (limitGroupId) {
+          if (sharedLimitGroupId) {
             const other = compiled.socketableById.get(r);
-            const otherGroupId = typeof other?.limit === "object" && other.limit?.id ? other.limit.id : null;
-            return otherGroupId === limitGroupId;
+            const otherGroupId =
+              typeof other?.limit === "object" && other.limit?.id && other.limit.id !== "GenericLimit1"
+                ? other.limit.id
+                : null;
+            return otherGroupId === sharedLimitGroupId;
           }
           return false;
         }).length;
@@ -1999,8 +2209,8 @@ export function applyCraftAction(
       let rareName: string;
       [rareName, curPrng] = rollRareName(curPrng);
       nextItem = { ...nextItem, rarity: "RARE", name: rareName, mods: [] };
-      const limits = getAffixLimits(base, "RARE");
-      const targetTotal = Math.min(4, limits.maxPrefixes + limits.maxSuffixes);
+      const limits = getAffixLimits(base, "RARE", nextItem, compiled);
+      const targetTotal = Math.min(4, limits.maxTotal);
       const forcedSide: CraftAffixSide | null = effects.has("sinistral_alchemy")
         ? "Prefix"
         : effects.has("dextral_alchemy")
@@ -2162,7 +2372,7 @@ export function applyCraftAction(
         mods: nextItem.mods.map((m) => (m.uid === chosen.uid ? { ...m, fractured: true } : m)),
       };
     } else if (cur.kind === "desecrate") {
-      const limits = getAffixLimits(base, "RARE");
+      const limits = getAffixLimits(base, "RARE", nextItem, compiled);
       const extraTags = cur.extraTags ?? [];
       const factionTag: CraftPendingDesecrationSlot["factionTag"] = effects.has("sovereign_ulaman")
         ? "ulaman_mod"
@@ -2182,8 +2392,12 @@ export function applyCraftAction(
         }
         nextItem = { ...nextItem, mods: keptMods, pendingDesecration: [], corrupted: true };
         const counts = countItemAffixes(nextItem);
-        const needP = Math.max(0, limits.maxPrefixes - counts.prefixes);
-        const needS = Math.max(0, limits.maxSuffixes - counts.suffixes);
+        const totalRoom = Math.max(0, limits.maxTotal - (counts.prefixes + counts.suffixes));
+        const needP = Math.min(Math.max(0, limits.maxPrefixes - counts.prefixes), totalRoom);
+        const needS = Math.min(
+          Math.max(0, limits.maxSuffixes - counts.suffixes),
+          Math.max(0, totalRoom - needP),
+        );
         const slotsToCreate: CraftAffixSide[] = [
           ...Array.from({ length: needP }, (): CraftAffixSide => "Prefix"),
           ...Array.from({ length: needS }, (): CraftAffixSide => "Suffix"),
@@ -2241,9 +2455,10 @@ export function applyCraftAction(
         }
 
         const sideIsFull =
-          chosenSide === "Prefix"
+          counts.prefixes + counts.suffixes >= limits.maxTotal ||
+          (chosenSide === "Prefix"
             ? counts.prefixes >= limits.maxPrefixes
-            : counts.suffixes >= limits.maxSuffixes;
+            : counts.suffixes >= limits.maxSuffixes);
         if (sideIsFull) {
           const removable = findRemovableMods(compiled, nextItem, { side: chosenSide });
           if (removable.length > 0) {
@@ -2377,6 +2592,7 @@ export function applyCraftAction(
     const guaranteedId =
       ess.guaranteedModsByClass[base.itemClass] ?? ess.guaranteedModsByClass[base.slotGroup];
     let guaranteedMod = guaranteedId ? compiled.modById.get(guaranteedId) : undefined;
+    const socketedExtraTags = getSocketedExtraTags(compiled, nextItem);
     const outcomeChoices = (
       ess.outcomesByClass?.[base.itemClass] ??
       ess.outcomesByClass?.[base.slotGroup] ??
@@ -2384,7 +2600,7 @@ export function applyCraftAction(
     )
       .map((c) => ({ mod: compiled.modById.get(c.mod), weight: c.weight ?? 1 }))
       .filter((c): c is { mod: CraftModDef; weight: number } =>
-        Boolean(c.mod && c.weight > 0 && (c.mod.essenceOnly || resolveModSpawnWeight(c.mod, base) > 0)),
+        Boolean(c.mod && c.weight > 0 && (c.mod.essenceOnly || resolveModSpawnWeight(c.mod, base, socketedExtraTags) > 0)),
       );
 
     if (ess.kind === "normal_to_magic") {
@@ -2404,12 +2620,13 @@ export function applyCraftAction(
       let removable = findRemovableMods(compiled, nextItem, { side });
       // 만약 보장 모드의 접두/접미 슬롯이 꽉 차 있다면 해당 방향에서 우선 제거해야 장착 가능하다.
       if (guaranteedMod) {
-        const limits = getAffixLimits(base, "RARE");
+        const limits = getAffixLimits(base, "RARE", nextItem, compiled);
         const counts = countItemAffixes(nextItem);
         const sideFull =
-          guaranteedMod.affixType === "Prefix"
+          counts.prefixes + counts.suffixes >= limits.maxTotal ||
+          (guaranteedMod.affixType === "Prefix"
             ? counts.prefixes >= limits.maxPrefixes
-            : counts.suffixes >= limits.maxSuffixes;
+            : counts.suffixes >= limits.maxSuffixes);
         if (sideFull) {
           const sameSide = removable.filter((m) => m.affixType === guaranteedMod!.affixType);
           if (sameSide.length > 0) removable = sameSide;
@@ -2436,9 +2653,10 @@ export function applyCraftAction(
         if (d?.group) usedGroups.add(d.group.toLowerCase());
         for (const f of d?.families ?? []) if (f) usedFamilies.add(f.toLowerCase());
       }
-      const limits = getAffixLimits(base, nextItem.rarity);
+      const limits = getAffixLimits(base, nextItem.rarity, nextItem, compiled);
       const counts = countItemAffixes(nextItem);
       const nonConflicting = outcomeChoices.filter(({ mod }) => {
+        if (counts.prefixes + counts.suffixes >= limits.maxTotal) return false;
         if (mod.affixType === "Prefix" && counts.prefixes >= limits.maxPrefixes) return false;
         if (mod.affixType === "Suffix" && counts.suffixes >= limits.maxSuffixes) return false;
         if (mod.group && usedGroups.has(mod.group.toLowerCase())) return false;
@@ -2560,6 +2778,7 @@ export interface InspectableCraftModRow {
   fractured: boolean;
   desecrated: boolean;
   faction?: CraftDesecrationFaction | null;
+  warpingInfluence?: string | null;
 }
 
 export function inspectCraftItemMods(
@@ -2568,6 +2787,7 @@ export function inspectCraftItemMods(
   lang: LocaleId,
 ): InspectableCraftModRow[] {
   const base = compiled.baseById.get(item.baseId);
+  const extraTags = getSocketedExtraTags(compiled, item);
   const rows: InspectableCraftModRow[] = [];
   // 인게임 툴팁과 동일하게 항상 접두(Prefix) 먼저, 그다음 접미(Suffix) 순으로 정렬한다.
   const orderedMods = [
@@ -2577,7 +2797,7 @@ export function inspectCraftItemMods(
   for (const m of orderedMods) {
     const def = compiled.modById.get(m.modId);
     if (!def) continue;
-    const localTier = resolveBaseModTier(compiled, base, def);
+    const localTier = resolveBaseModTier(compiled, base, def, extraTags);
     const rawAffixName =
       lang === "ko"
         ? def.nameKo || def.name
@@ -2600,6 +2820,7 @@ export function inspectCraftItemMods(
       fractured: Boolean(m.fractured),
       desecrated: isDesec,
       faction: isDesec ? getDesecratedModFaction(def) : null,
+      warpingInfluence: getModWarpingInfluenceTag(compiled, def),
     });
   }
   return rows;
@@ -2871,6 +3092,7 @@ export function matchesCraftTarget(
 ): boolean {
   if (!target.groups.length) return false;
   const base = compiled.baseById.get(item.baseId);
+  const extraTags = getSocketedExtraTags(compiled, item);
   const wanted = new Set(target.groups.map((g) => g.toLowerCase()));
   let matched = 0;
   const countedGroups = new Set<string>();
@@ -2879,7 +3101,7 @@ export function matchesCraftTarget(
     if (!def || !def.group) continue;
     const gKey = def.group.toLowerCase();
     if (!wanted.has(gKey) || countedGroups.has(gKey)) continue;
-    const localTier = resolveBaseModTier(compiled, base, def).tier;
+    const localTier = resolveBaseModTier(compiled, base, def, extraTags).tier;
     if (target.maxTier !== null && (localTier === null || localTier > target.maxTier)) continue;
     countedGroups.add(gKey);
     matched += 1;
