@@ -1178,4 +1178,60 @@ test("베이스 선선택기(CraftBaseSelector) 필터·정렬·고정옵션 검
   const policySrc = fs.readFileSync(path.resolve(here, "../src/craft/CraftWeightPolicyBadge.tsx"), "utf8");
   assert.match(policySrc, /craft-policy-hl-red/);
   assert.doesNotMatch(pageSrc, /재무장|무장 트레이|무장 중|무장한 징조|무장 징조/);
+  // 8) 하단 탭 용어('소모한 재화 기록' / '등장 가능 어픽스'), 화폐 아이콘 표기 및 DB 어픽스 스타일 그룹화(buildCraftAffixFamilies) 검증
+  assert.match(pageSrc, /소모한 재화 기록/);
+  assert.match(pageSrc, /등장 가능 어픽스/);
+  assert.doesNotMatch(pageSrc, /소모 가계부|가능 후보 풀/);
+  assert.match(pageSrc, /craft-cost-token/);
+  assert.doesNotMatch(pageSrc, /Div \(\$\{branchValuation\.exaltedTotal/);
+
+  const { buildCraftAffixFamilies } = await import("../src/craft/craftAffixPool.ts");
+  const realCompiled = compileCraftRules(realBundle);
+  const realGloves = realBundle.bases.find(
+    (b) => b.itemClass === "Gloves" && b.maxSockets >= 1 && b.reqLevel >= 65,
+  );
+  assert.ok(realGloves);
+  const [g0, pG] = createBlankCraftItem(realCompiled, realGloves.id, 82, createPrngState("pool-ui-1"));
+  const gS = applyCraftAction(realCompiled, g0, { type: "currency", currencyId: "artificer" }, [], pG);
+  const gK = applyCraftAction(
+    realCompiled,
+    gS.item,
+    { type: "socket_rune", socketIndex: 0, socketableId: "katlas-gloom" },
+    [],
+    gS.prngState,
+  );
+  const gPool = getEligibleCandidateMods(
+    realCompiled,
+    { ...gK.item, rarity: "RARE", mods: [] },
+    { targetRarity: "RARE" },
+  );
+  const grouped = buildCraftAffixFamilies({
+    compiled: realCompiled,
+    base: realGloves,
+    candidateMods: gPool.candidates.map((c) => c.mod),
+    extraTags: ["decay"],
+    lang: "ko",
+  });
+  assert.ok(grouped.prefixes.length > 0 && grouped.suffixes.length > 0);
+  // 영향력 룬(카틀라 부패) 가족이 상단에 정렬되고, 티어별로 깔끔히 그룹화되어야 한다
+  assert.ok(grouped.warpingFamilyCount >= 10, "카틀라 부패 어픽스 가족이 최소 10개 그룹 이상이어야 합니다");
+  assert.equal(grouped.prefixes[0].warpingTag, "decay");
+  const witherFam = grouped.suffixes.find((f) => f.group === "WitheredEffect" && f.warpingTag === "decay");
+  assert.ok(witherFam);
+  assert.deepEqual(
+    witherFam.tiers.map((t) => t.tier),
+    [1, 2],
+  );
+  // 영향력만 보기 필터 & 한글 검색("위축") 검증
+  const witherFiltered = buildCraftAffixFamilies({
+    compiled: realCompiled,
+    base: realGloves,
+    candidateMods: gPool.candidates.map((c) => c.mod),
+    extraTags: ["decay"],
+    lang: "ko",
+    query: "위축",
+    influenceOnly: true,
+  });
+  assert.equal(witherFiltered.allFamilies.length, 1);
+  assert.equal(witherFiltered.allFamilies[0].group, "WitheredEffect");
 });

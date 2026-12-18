@@ -62,6 +62,8 @@ import { createPrngState, type PrngState } from "./prng";
 import { craftPath } from "./route";
 import type { DesktopCraftHandoffPayload } from "./desktopHandoff";
 import { CraftBaseSelector } from "./CraftBaseSelector";
+import { CraftAffixPoolPanel } from "./CraftAffixPoolPanel";
+import { formatCraftWarpingTagLabel, formatModRangeTemplate } from "./craftAffixPool";
 import { CraftHoverTooltip, type CraftHoverTooltipData } from "./CraftHoverTooltip";
 import { CraftWeightPolicyBadge } from "./CraftWeightPolicyBadge";
 import type {
@@ -105,21 +107,6 @@ const DESECRATION_FACTION_LABEL: Record<string, [string, string]> = {
   kurgal: ["쿠르갈", "Kurgal"],
   breach: ["별세계", "Otherworldly"],
 };
-
-const WARPING_INFLUENCE_LABEL: Record<string, [string, string]> = {
-  decay: ["부패", "Decay"],
-  chronomancy: ["시간술", "Chronomancy"],
-  marksman: ["지정사수", "Marksman"],
-  berserking: ["광폭화", "Berserking"],
-  destruction: ["파괴", "Destruction"],
-  soul: ["영혼", "Soul"],
-};
-
-function formatWarpingTagLabel(tag: string, isKo: boolean): string {
-  const pair = WARPING_INFLUENCE_LABEL[tag.toLowerCase()];
-  if (pair) return isKo ? pair[0] : pair[1];
-  return tag;
-}
 
 const rulesMemoryCache = new Map<GameId, CraftRulesBundle>();
 
@@ -248,8 +235,6 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   const [essenceSearch, setEssenceSearch] = useState("");
   const [runeSearch, setRuneSearch] = useState("");
   const [activeSocketIdx, setActiveSocketIdx] = useState(0);
-  const [poolSearch, setPoolSearch] = useState("");
-  const [poolInfluenceOnly, setPoolInfluenceOnly] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
 
   // 목표 자동 굴림 & 몬테카를로 설정
@@ -959,13 +944,13 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
       const entries = resolveSocketableEntriesForBase(s, currentBase);
       const tagWords = entries
         .flatMap((e) => e.addsTags ?? [])
-        .map((tg) => `${tg} ${formatWarpingTagLabel(tg, true)} ${formatWarpingTagLabel(tg, false)}`)
+        .map((tg) => `${tg} ${formatCraftWarpingTagLabel(tg, true)} ${formatCraftWarpingTagLabel(tg, false)}`)
         .join(" ");
       return `${s.name} ${s.nameKo ?? ""} ${lines.join(" ")} ${tagWords}`.toLowerCase().includes(q);
     });
   }, [compiled, currentBase, runeSearch, isKo]);
 
-  // 현재 베이스에 등장 가능한 어픽스 그룹 목록 (목표 자동 굴림 & 후보 풀 탭용)
+  // 현재 베이스에 등장 가능한 전체 후보 접사 목록 (목표 자동 굴림 & 등장 가능 어픽스 탭 공용)
   const candidatePoolAll = useMemo(() => {
     if (!compiled || !currentItem || !currentBase) return [];
     const minModLevel =
@@ -983,52 +968,77 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     return pool.candidates.map((c) => c.mod);
   }, [compiled, currentItem, currentBase, heldTool]);
 
-  const candidateWarpingCount = useMemo(() => {
-    if (!compiled || activeWarpingTags.length === 0) return 0;
-    return candidatePoolAll.filter((m) => Boolean(getModWarpingInfluenceTag(compiled, m))).length;
-  }, [compiled, candidatePoolAll, activeWarpingTags.length]);
-
-  const candidatePoolPreview = useMemo(() => {
-    if (!compiled) return [];
-    const q = poolSearch.trim().toLowerCase();
-    const filterWarpOnly = poolInfluenceOnly && candidateWarpingCount > 0;
-    const filtered = candidatePoolAll.filter((m) => {
-      const warpTag = getModWarpingInfluenceTag(compiled, m);
-      if (filterWarpOnly && !warpTag) return false;
-      if (!q) return true;
-      const linesBlob = m.lines.map((l) => `${l.en} ${l.ko ?? ""}`).join(" ");
-      const warpBlob = warpTag
-        ? `${warpTag} ${formatWarpingTagLabel(warpTag, true)} ${formatWarpingTagLabel(warpTag, false)}`
-        : "";
-      return `${m.name} ${m.nameKo ?? ""} ${m.group} ${m.tags.join(" ")} ${warpBlob} ${linesBlob}`
-        .toLowerCase()
-        .includes(q);
-    });
-    // 영향력 룬을 장착한 상태에서는 새로 개방된 영향력 속성이 후보 풀 상단에 바로 보이도록 우선 정렬한다.
-    if (activeWarpingTags.length > 0) {
-      return [...filtered].sort((a, b) => {
-        const aw = getModWarpingInfluenceTag(compiled, a) ? 1 : 0;
-        const bw = getModWarpingInfluenceTag(compiled, b) ? 1 : 0;
-        if (aw !== bw) return bw - aw;
-        return 0;
-      });
+  const candidateAffixFamilyCount = useMemo(() => {
+    if (!compiled) return 0;
+    const keys = new Set<string>();
+    for (const mod of candidatePoolAll) {
+      const warpTag = getModWarpingInfluenceTag(compiled, mod) ?? "";
+      keys.add(`${mod.affixType}:${(mod.group || mod.id).toLowerCase()}:${warpTag}`);
     }
-    return filtered;
-  }, [compiled, candidatePoolAll, poolSearch, poolInfluenceOnly, candidateWarpingCount, activeWarpingTags.length]);
+    return keys.size;
+  }, [compiled, candidatePoolAll]);
+
+  const currentModIdSet = useMemo(
+    () => new Set((currentItem?.mods ?? []).map((m) => m.modId)),
+    [currentItem?.mods],
+  );
+
+  const currentModGroupSet = useMemo(() => {
+    const out = new Set<string>();
+    if (!compiled || !currentItem) return out;
+    for (const m of currentItem.mods) {
+      const grp = compiled.modById.get(m.modId)?.group;
+      if (grp) out.add(grp.toLowerCase());
+    }
+    return out;
+  }, [compiled, currentItem]);
+
+  const heldCutoffLabel = useMemo(() => {
+    if (!compiled || heldTool?.type !== "currency") return null;
+    const cur = compiled.currencyById.get(heldTool.id);
+    if (!cur || cur.minModLevel <= 1) return null;
+    const name = (isKo ? cur.nameKo : cur.name) || cur.name;
+    return isKo
+      ? `${name} 최소 레벨 컷오프 적용 (Lv.${cur.minModLevel}+)`
+      : `${name} cutoff active (Lv.${cur.minModLevel}+)`;
+  }, [compiled, heldTool, isKo]);
+
+  const handleToggleTargetGroup = useCallback((group: string) => {
+    setTargetGroups((prev) => {
+      if (prev.includes(group)) return prev.filter((g) => g !== group);
+      if (prev.length >= 3) return prev;
+      return [...prev, group];
+    });
+  }, []);
 
   const distinctTargetableGroups = useMemo(() => {
-    const map = new Map<string, { group: string; sampleLine: string; affixType: string; warpingTag: string | null }>();
-    for (const mod of candidatePoolPreview) {
-      if (!mod.group || map.has(mod.group)) continue;
-      const spec = mod.lines[0];
-      const sampleLine = spec
-        ? formatRolledLine(spec, spec.ranges.map(([, hi]) => hi), isKo ? "ko" : "en", false)
-        : mod.group;
+    const map = new Map<
+      string,
+      { group: string; sampleLine: string; affixType: string; warpingTag: string | null; topLevel: number }
+    >();
+    const targetLang = lang === "ja" && game === "poe2" ? "ja" : isKo ? "ko" : "en";
+    for (const mod of candidatePoolAll) {
+      if (!mod.group) continue;
+      const existing = map.get(mod.group);
+      if (existing && existing.topLevel >= mod.level) continue;
+      const sampleLine = formatModRangeTemplate(mod, targetLang) || mod.group;
       const warpingTag = compiled ? getModWarpingInfluenceTag(compiled, mod) : null;
-      map.set(mod.group, { group: mod.group, sampleLine, affixType: mod.affixType, warpingTag });
+      map.set(mod.group, {
+        group: mod.group,
+        sampleLine,
+        affixType: mod.affixType,
+        warpingTag,
+        topLevel: mod.level,
+      });
     }
-    return [...map.values()];
-  }, [candidatePoolPreview, compiled, isKo]);
+    return [...map.values()].sort((a, b) => {
+      const aw = a.warpingTag ? 1 : 0;
+      const bw = b.warpingTag ? 1 : 0;
+      if (aw !== bw) return bw - aw;
+      if (a.affixType !== b.affixType) return a.affixType === "Prefix" ? -1 : 1;
+      return b.topLevel - a.topLevel;
+    });
+  }, [candidatePoolAll, compiled, game, isKo, lang]);
 
   // 가계부 시세 합산 (미확인 항목은 0 처리하지 않고 unpricedCount로 분리!)
   const computeSpendValuation = useCallback(
@@ -1091,6 +1101,22 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
     () => computeSpendValuation(currentNode?.branchSpend ?? {}),
     [computeSpendValuation, currentNode?.branchSpend],
   );
+
+  // 몬테카를로 시뮬레이션 시행당 평균 기대 비용(Div/Ex 환산 + 주요 소모 화폐 아이콘)
+  const monteCarloValuation = useMemo(() => {
+    const mc = worker.monteCarloResult;
+    if (!mc) return null;
+    const spendMap: Record<string, CraftSpendEntry> = {};
+    for (const [key, count] of Object.entries(mc.meanSpendAllTrials ?? {})) {
+      if (!(count > 0)) continue;
+      const sep = key.indexOf(":");
+      if (sep <= 0) continue;
+      const kind = key.slice(0, sep) as CraftSpendEntry["kind"];
+      const id = key.slice(sep + 1);
+      spendMap[key] = { kind, id, count };
+    }
+    return computeSpendValuation(spendMap);
+  }, [computeSpendValuation, worker.monteCarloResult]);
 
   const pickUpTool = (tool: NonNullable<HeldTool>) => {
     if (heldTool && heldTool.type === tool.type && heldTool.id === tool.id) {
@@ -1395,6 +1421,49 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
   const affixLimits = getAffixLimits(currentBase, currentItem.rarity, currentItem, compiled);
   const selectedCompare =
     pobCompareResults.find((r) => r.slot === targetEquipSlot) ?? pobCompareResults[0] ?? null;
+
+  const divineCurrencyMeta =
+    compiled.currencyById.get("divine") ??
+    compiled.bundle.currencies.find((c) => c.kind === "divine" && c.tier === "normal");
+  const exaltedCurrencyMeta =
+    compiled.currencyById.get("exalt") ??
+    compiled.bundle.currencies.find((c) => c.kind === "exalt" && c.tier === "normal");
+
+  const renderCurrencyAmount = (
+    kind: "divine" | "exalt",
+    amount: number,
+    opts?: { muted?: boolean; zeroFallback?: boolean },
+  ) => {
+    const meta = kind === "divine" ? divineCurrencyMeta : exaltedCurrencyMeta;
+    const fullName =
+      kind === "divine"
+        ? t("신성한 오브", "Divine Orb", "神のオーブ")
+        : t("엑잘티드 오브", "Exalted Orb", "高貴なオーブ");
+    const shortUnit = kind === "divine" ? "Div" : "Ex";
+    const formatted = opts?.zeroFallback
+      ? "0"
+      : kind === "divine"
+        ? amount >= 100
+          ? amount.toFixed(1)
+          : amount.toFixed(2)
+        : amount >= 100
+          ? Math.round(amount).toLocaleString()
+          : amount.toFixed(1);
+    return (
+      <span
+        className={`craft-cost-token is-${kind} ${opts?.muted ? "is-muted" : ""}`}
+        title={`${formatted} ${fullName}`}
+        aria-label={`${formatted} ${fullName}`}
+      >
+        {meta?.iconUrl ? (
+          <img src={meta.iconUrl} alt={fullName} width={16} height={16} />
+        ) : (
+          <span className="craft-cost-unit-fallback">{shortUnit}</span>
+        )}
+        <strong>{formatted}</strong>
+      </span>
+    );
+  };
 
   const readAnchorRect = (el: HTMLElement) => {
     const r = el.getBoundingClientRect();
@@ -1716,7 +1785,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
           variant: "teal",
         },
         ...addedTags.map((tg) => ({
-          label: t(`${formatWarpingTagLabel(tg, true)} 속성 개방`, `Unlocks ${formatWarpingTagLabel(tg, false)}`),
+          label: t(`${formatCraftWarpingTagLabel(tg, true)} 속성 개방`, `Unlocks ${formatCraftWarpingTagLabel(tg, false)}`),
           variant: "gold" as const,
         })),
         ...(suffixDelta > 0
@@ -1974,7 +2043,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                 </span>
                 {activeWarpingTags.map((tag) => (
                   <span key={tag} className="craft-affix-pill is-warping">
-                    {t(`${formatWarpingTagLabel(tag, true)} 영향력`, `${formatWarpingTagLabel(tag, false)} Influence`)}
+                    {t(`${formatCraftWarpingTagLabel(tag, true)} 영향력`, `${formatCraftWarpingTagLabel(tag, false)} Influence`)}
                   </span>
                 ))}
                 {(socketedEffects?.maxSuffixesDelta ?? 0) > 0 && (
@@ -2259,7 +2328,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                         {row.affixName && <strong style={{ color: "#e5dac3" }}>{row.affixName}</strong>}
                         {row.warpingInfluence && (
                           <span className="craft-affix-pill is-warping">
-                            {formatWarpingTagLabel(row.warpingInfluence, isKo)}
+                            {formatCraftWarpingTagLabel(row.warpingInfluence, isKo)}
                           </span>
                         )}
                         {row.desecrated && (
@@ -2375,7 +2444,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
             )}
           </div>
 
-          {/* 하단 가계부 / 목표 자동 굴림 / 가능 후보 풀 탭 */}
+          {/* 하단 소모한 재화 기록 / 목표 자동 굴림 / 등장 가능 어픽스 탭 */}
           <div className="craft-card">
             <div className="craft-subtabs" role="tablist">
               <button
@@ -2384,7 +2453,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                 onClick={() => setSubTab("ledger")}
               >
                 <Coins size={13} />
-                <span>{t("소모 가계부 · 기록", "Spend Ledger & History")}</span>
+                <span>{t("소모한 재화 기록", "Spend & History", "消費履歴")}</span>
               </button>
               <button
                 type="button"
@@ -2401,7 +2470,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
               >
                 <Search size={13} />
                 <span>
-                  {t("가능 후보 풀", "Candidate Pool")} ({candidatePoolPreview.length})
+                  {t("등장 가능 어픽스", "Rollable Affixes", "付与可能モッド")} ({candidateAffixFamilyCount})
                 </span>
               </button>
             </div>
@@ -2409,11 +2478,28 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
             {subTab === "ledger" && (
               <div style={{ display: "grid", gap: 10 }}>
                 <div className="craft-ledger-summary">
-                  <span>
-                    <strong>{t("현재 아이템 누적 소모:", "Current branch spend:")}</strong>{" "}
-                    {branchValuation.pricedKinds > 0
-                      ? `${branchValuation.divineTotal.toFixed(2)} Div (${branchValuation.exaltedTotal.toFixed(1)} Ex)`
-                      : t("0 (또는 시세 미반영)", "0")}
+                  <span className="craft-ledger-summary-main">
+                    <strong>{t("현재 아이템 누적 소모:", "Current branch spend:")}</strong>
+                    {branchValuation.pricedKinds > 0 ? (
+                      <span className="craft-cost-group">
+                        {branchValuation.divineTotal >= 0.01 ? (
+                          <>
+                            {renderCurrencyAmount("divine", branchValuation.divineTotal)}
+                            {branchValuation.exaltedTotal > 0 && (
+                              <span className="craft-cost-sep" aria-hidden="true">·</span>
+                            )}
+                            {branchValuation.exaltedTotal > 0 &&
+                              renderCurrencyAmount("exalt", branchValuation.exaltedTotal, { muted: true })}
+                          </>
+                        ) : (
+                          renderCurrencyAmount("exalt", branchValuation.exaltedTotal)
+                        )}
+                      </span>
+                    ) : (
+                      <span className="craft-cost-group">
+                        {renderCurrencyAmount("exalt", 0, { muted: true, zeroFallback: true })}
+                      </span>
+                    )}
                   </span>
                   {branchValuation.unpricedItems > 0 && (
                     <small style={{ color: "var(--cs-dim)" }}>
@@ -2424,22 +2510,28 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
 
                 {branchValuation.rows.length > 0 && (
                   <ul className="craft-ledger-list">
-                    {branchValuation.rows.map((r) => (
-                      <li key={r.key} className="craft-ledger-item">
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          {r.iconUrl && <img src={r.iconUrl} alt="" width={18} height={18} />}
-                          <span>{r.name}</span>
-                        </span>
-                        <span>
-                          <strong>×{r.count.toLocaleString()}</strong>
-                          {r.divineEach !== null && (
-                            <small style={{ color: "var(--cs-dim)", marginLeft: 6 }}>
-                              ({(r.divineEach * r.count).toFixed(2)} Div)
-                            </small>
-                          )}
-                        </span>
-                      </li>
-                    ))}
+                    {branchValuation.rows.map((r) => {
+                      const divCost = r.divineEach !== null ? r.divineEach * r.count : null;
+                      const exCost = r.exaltedEach !== null ? r.exaltedEach * r.count : null;
+                      return (
+                        <li key={r.key} className="craft-ledger-item">
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            {r.iconUrl && <img src={r.iconUrl} alt="" width={18} height={18} />}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {r.name}
+                            </span>
+                          </span>
+                          <span className="craft-ledger-item-right">
+                            <strong>×{r.count.toLocaleString()}</strong>
+                            {divCost !== null && divCost >= 0.01
+                              ? renderCurrencyAmount("divine", divCost, { muted: true })
+                              : exCost !== null && exCost > 0
+                                ? renderCurrencyAmount("exalt", exCost, { muted: true })
+                                : null}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
 
@@ -2489,7 +2581,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                     <option value="">{t("+ 목표 옵션 계열 추가 (최대 3개)…", "+ Add target affix group…")}</option>
                     {distinctTargetableGroups.map((g) => (
                       <option key={g.group} value={g.group}>
-                        [{g.warpingTag ? `${formatWarpingTagLabel(g.warpingTag, isKo)} · ` : ""}
+                        [{g.warpingTag ? `${formatCraftWarpingTagLabel(g.warpingTag, isKo)} · ` : ""}
                         {g.affixType === "Prefix" ? t("접두", "P") : t("접미", "S")}] {g.sampleLine}
                       </option>
                     ))}
@@ -2667,76 +2759,56 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                         {worker.monteCarloResult.p90AttemptsOnSuccess ?? "—"} {t("회", "tries")}
                       </strong>
                     </div>
+                    {monteCarloValuation && (monteCarloValuation.pricedKinds > 0 || monteCarloValuation.rows.length > 0) && (
+                      <div className="craft-pob-metric craft-mc-cost-metric">
+                        <span>{t("시행당 평균 기대 소모", "Mean expected cost / trial")}</span>
+                        <div className="craft-mc-cost-row">
+                          {monteCarloValuation.pricedKinds > 0 && (
+                            <span className="craft-cost-group">
+                              {monteCarloValuation.divineTotal >= 0.01 ? (
+                                <>
+                                  {renderCurrencyAmount("divine", monteCarloValuation.divineTotal)}
+                                  {monteCarloValuation.exaltedTotal > 0 && (
+                                    <span className="craft-cost-sep" aria-hidden="true">·</span>
+                                  )}
+                                  {monteCarloValuation.exaltedTotal > 0 &&
+                                    renderCurrencyAmount("exalt", monteCarloValuation.exaltedTotal, { muted: true })}
+                                </>
+                              ) : (
+                                renderCurrencyAmount("exalt", monteCarloValuation.exaltedTotal)
+                              )}
+                            </span>
+                          )}
+                          <span className="craft-mc-cost-items">
+                            {monteCarloValuation.rows.slice(0, 3).map((r) => (
+                              <span key={r.key} className="craft-cost-token is-muted" title={r.name}>
+                                {r.iconUrl && <img src={r.iconUrl} alt={r.name} width={15} height={15} />}
+                                <strong>×{r.count >= 10 ? r.count.toFixed(0) : r.count.toFixed(1)}</strong>
+                              </span>
+                            ))}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             )}
 
             {subTab === "pool" && (
-              <div style={{ display: "grid", gap: 8 }}>
-                {candidateWarpingCount > 0 && (
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 11.5, color: "#d8b4fe" }}>
-                      {t(
-                        `장착한 영향력 룬(${activeWarpingTags.map((tg) => formatWarpingTagLabel(tg, true)).join(" · ")}) 전용 속성 ${candidateWarpingCount}종이 풀에 개방되었습니다.`,
-                        `${candidateWarpingCount} ${activeWarpingTags.map((tg) => formatWarpingTagLabel(tg, false)).join(" · ")} influence mods unlocked by socketed rune.`,
-                      )}
-                    </span>
-                    <button
-                      type="button"
-                      className={`craft-sim-btn ${poolInfluenceOnly ? "is-active" : ""}`}
-                      onClick={() => setPoolInfluenceOnly((v) => !v)}
-                    >
-                      {poolInfluenceOnly
-                        ? t(`전체 후보 보기 (${candidatePoolAll.length})`, `Show All (${candidatePoolAll.length})`)
-                        : t(`영향력 속성만 보기 (${candidateWarpingCount})`, `Influence Only (${candidateWarpingCount})`)}
-                    </button>
-                  </div>
-                )}
-                <input
-                  type="text"
-                  className="craft-sim-select"
-                  placeholder={t("가능 옵션·티어·영향력 검색 (선택한 화폐 최소 레벨 컷오프 자동 반영)…", "Search rollable mods for current base & held orb cutoff…")}
-                  value={poolSearch}
-                  onChange={(e) => setPoolSearch(e.target.value)}
-                />
-                <ul className="craft-ledger-list" style={{ maxHeight: 280 }}>
-                  {candidatePoolPreview.slice(0, 100).map((mod) => {
-                    const localTier = resolveBaseModTier(compiled, currentBase, mod, activeWarpingTags);
-                    const warpTag = getModWarpingInfluenceTag(compiled, mod);
-                    return (
-                      <li
-                        key={mod.id}
-                        className={`craft-ledger-item ${warpTag ? "is-warping-pool-row" : ""}`}
-                        style={{ alignItems: "flex-start", flexDirection: "column", gap: 2 }}
-                      >
-                        <div style={{ display: "flex", gap: 6, width: "100%", alignItems: "center", flexWrap: "wrap" }}>
-                          <span className={`craft-affix-pill ${mod.affixType === "Prefix" ? "is-prefix" : "is-suffix"}`}>
-                            {mod.affixType === "Prefix" ? t("접두", "P") : t("접미", "S")}
-                          </span>
-                          <span className={`craft-affix-pill ${localTier.tier === 1 ? "is-t1" : "is-tier"}`}>
-                            {localTier.tier !== null
-                              ? `T${localTier.tier}${localTier.totalTiers ? `/${localTier.totalTiers}` : ""}`
-                              : "Ess"}
-                          </span>
-                          {warpTag && (
-                            <span className="craft-affix-pill is-warping">
-                              {formatWarpingTagLabel(warpTag, isKo)}
-                            </span>
-                          )}
-                          <small style={{ color: "var(--cs-dim)" }}>Lv.{mod.level}</small>
-                          <strong style={{ fontSize: 11.5 }}>{(isKo ? mod.nameKo : mod.name) || mod.name}</strong>
-                        </div>
-                        <div style={{ color: warpTag ? "#d8b4fe" : "#9db7eb", fontSize: 11.5 }}>
-                          {mod.lines
-                            .map((l) => formatRolledLine(l, l.ranges.map(([, hi]) => hi), isKo ? "ko" : "en", true))
-                            .join(" / ")}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
+              <CraftAffixPoolPanel
+                compiled={compiled}
+                base={currentBase}
+                itemLevel={currentItem.itemLevel}
+                candidateMods={candidatePoolAll}
+                activeWarpingTags={activeWarpingTags}
+                currentModIds={currentModIdSet}
+                currentModGroups={currentModGroupSet}
+                heldCutoffLabel={heldCutoffLabel}
+                targetGroups={targetGroups}
+                onToggleTargetGroup={handleToggleTargetGroup}
+                lang={lang}
+              />
             )}
           </div>
         </section>
@@ -3332,7 +3404,7 @@ export const CraftSimulatorPage: React.FC<CraftSimulatorPageProps> = ({
                                 <strong>{(isKo ? sock.nameKo : sock.name) || sock.name}</strong>
                                 {addedTags.map((tg) => (
                                   <span key={tg} className="craft-affix-pill is-warping">
-                                    {formatWarpingTagLabel(tg, isKo)}
+                                    {formatCraftWarpingTagLabel(tg, isKo)}
                                   </span>
                                 ))}
                                 {suffixDelta > 0 && (

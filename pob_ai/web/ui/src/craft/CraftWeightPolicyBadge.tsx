@@ -23,9 +23,9 @@ export const CraftWeightPolicyBadge: React.FC<CraftWeightPolicyBadgeProps> = ({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const open = hovered || pinned;
 
-  // 팝오버가 클릭으로 고정되었을 때 바깥 클릭 또는 Esc 키로 닫는다.
+  // 팝오버가 열려 있을 때 바깥 클릭 또는 Esc 키로 즉시 닫는다.
   useEffect(() => {
-    if (!pinned) return;
+    if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPinned(false);
@@ -44,7 +44,7 @@ export const CraftWeightPolicyBadge: React.FC<CraftWeightPolicyBadgeProps> = ({
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [pinned]);
+  }, [open]);
 
   const badgeText =
     weightModel === "binary_equal"
