@@ -34,7 +34,11 @@ from .admin_db_usage import (
     validate_db_fetch_args,
     validate_db_view_args,
 )
-from .admin_engagement import ScreenSample, initialize_engagement_schema, query_engagement
+from .admin_engagement import (
+    ScreenSample,
+    initialize_engagement_schema,
+    query_engagement,
+)
 from .admin_error_logs import (
     ITEM_CLIPBOARD_RETENTION_SECONDS,
     initialize_error_logs_schema,
@@ -1153,7 +1157,8 @@ class AnalyticsStore:
             "daily": daily,
             "features": [
                 feature_counts.get(
-                    name, {"name": name, "count24h": 0, "count7d": 0, "uv24h": 0, "uv7d": 0}
+                    name,
+                    {"name": name, "count24h": 0, "count7d": 0, "uv24h": 0, "uv7d": 0},
                 )
                 for name in _FEATURES
             ],

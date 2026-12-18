@@ -514,6 +514,93 @@
   gap: 10px;
 }
 
+.admin-usage-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(2, minmax(82px, 24%));
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.admin-usage-columns span:not(:first-child) {
+  text-align: right;
+}
+
+.admin-usage-columns b {
+  color: var(--gold);
+}
+
+.admin-engagement {
+  display: grid;
+  gap: 12px;
+  border-top: 1px solid rgba(200, 165, 103, 0.2);
+  padding-top: 14px;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+}
+
+.admin-engagement-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+@media (max-width: 600px), (min-width: 861px) and (max-width: 1020px) {
+  .admin-engagement-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.admin-engagement-stats div {
+  padding: 10px;
+  background: rgba(200, 165, 103, 0.06);
+  border-radius: 6px;
+}
+
+.admin-engagement-stats dt {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.admin-engagement-stats dd {
+  margin: 6px 0 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--gold);
+}
+
+.admin-engagement table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: right;
+  font-size: 12px;
+}
+
+.admin-engagement th,
+.admin-engagement td {
+  padding: 7px 3px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  text-align: right;
+}
+
+.admin-engagement th:first-child {
+  text-align: left;
+}
+
+.admin-engagement thead,
+.admin-engagement tbody th {
+  color: var(--text-muted);
+}
+
+.admin-engagement .admin-subpanel-note {
+  line-height: 1.65;
+}
+
 .admin-feature-row {
   display: flex;
   flex-direction: column;

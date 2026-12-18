@@ -50,12 +50,30 @@ export function classifyPageviewBucket(pathname: string): PageviewBucket | null 
 // StrictMode 이중 마운트 및 언어/쿼리 변경 재렌더로 인한 연속 중복 보고를 방지한다.
 let lastReportedPathKey = "";
 
+export function canReportMetrics(): boolean {
+  return typeof window !== "undefined" && typeof fetch === "function" &&
+    (typeof navigator === "undefined" || navigator.webdriver !== true);
+}
+
+export function postMetric(kind: "pageview" | "engagement", body: object): void {
+  void fetch(`/api/metrics/${kind}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      [kind === "pageview" ? "X-POB-Pageview" : "X-POB-Engagement"]: "1",
+    },
+    body: JSON.stringify(body),
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    keepalive: true,
+  }).catch(() => {
+    // 통계 전송 실패는 화면 탐색을 막지 않는다.
+  });
+}
+
 /** 현재 경로의 페이지뷰를 백엔드 비컨(POST /api/metrics/pageview)으로 전송한다. */
 export function reportPageview(pathname: string): boolean {
-  if (typeof window === "undefined" || typeof fetch !== "function") return false;
-  if (typeof navigator !== "undefined" && navigator.webdriver === true) {
-    return false;
-  }
+  if (!canReportMetrics()) return false;
   const bucket = classifyPageviewBucket(pathname);
   if (!bucket) return false;
 
@@ -67,18 +85,6 @@ export function reportPageview(pathname: string): boolean {
   if (lastReportedPathKey === pathKey) return false;
   lastReportedPathKey = pathKey;
 
-  void fetch("/api/metrics/pageview", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-POB-Pageview": "1",
-    },
-    body: JSON.stringify({ page: bucket }),
-    credentials: "omit",
-    referrerPolicy: "no-referrer",
-    keepalive: true,
-  }).catch(() => {
-    // 페이지뷰 집계 실패는 사용자 화면 탐색에 영향을 주지 않는다.
-  });
+  postMetric("pageview", { page: bucket });
   return true;
 }

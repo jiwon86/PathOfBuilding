@@ -248,6 +248,8 @@ export default function GuideDrawerEditor({
   const [publishVisibility, setPublishVisibility] = useState<Exclude<GuideVisibility, "draft">>("public");
   const [desiredVisibility, setDesiredVisibility] = useState<GuideVisibility>("draft");
   const [visibilityNotice, setVisibilityNotice] = useState<string | null>(null);
+  const [confirmUnpublishOpen, setConfirmUnpublishOpen] = useState(false);
+  const [hasUnpublishedChanges, setHasUnpublishedChanges] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [brokenLinks, setBrokenLinks] = useState<GuideBrokenLink[]>([]);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -369,6 +371,8 @@ export default function GuideDrawerEditor({
         setDesiredVisibility(res.guide.visibility);
         setPublishVisibility(res.guide.visibility === "unlisted" ? "unlisted" : "public");
         setVisibilityNotice(null);
+        setConfirmUnpublishOpen(false);
+        setHasUnpublishedChanges(Boolean(res.hasUnpublishedChanges));
         setActiveStageIndex(0);
         setSaveStatus("saved");
         setLoadingGuide(false);
@@ -419,6 +423,7 @@ export default function GuideDrawerEditor({
       if (!prev) return prev;
       return updater(prev);
     });
+    setHasUnpublishedChanges(true);
     setSaveStatus("dirty");
   }, []);
 
@@ -776,6 +781,8 @@ export default function GuideDrawerEditor({
       setActiveGuideId(created.guideId);
       setGuideMeta(created.guide);
       setDoc(normalizeDocument(created.guide.draftDocument ?? created.guide.document, defaultTitle));
+      setConfirmUnpublishOpen(false);
+      setHasUnpublishedChanges(false);
       setSaveStatus("saved");
       setActiveStageIndex(0);
       await onRefreshMyGuides();
@@ -823,6 +830,10 @@ export default function GuideDrawerEditor({
         res.guide.title,
       );
       setDoc(updatedDoc);
+      // 발행된 가이드의 단계 스냅샷 캡처는 초안 문서에만 반영되므로 재발행 필요 상태를 표시한다.
+      if (res.guide.visibility === "public" || res.guide.visibility === "unlisted") {
+        setHasUnpublishedChanges(true);
+      }
       setSaveStatus("saved");
       if (res.displaced.length > 0) {
         setDisplacedWarnings(res.displaced);
@@ -907,6 +918,8 @@ export default function GuideDrawerEditor({
       setGuideMeta(res.guide);
       setDesiredVisibility(res.guide.visibility);
       setPublishVisibility(res.guide.visibility === "unlisted" ? "unlisted" : "public");
+      setConfirmUnpublishOpen(false);
+      setHasUnpublishedChanges(false);
       setSaveStatus("saved");
       setVisibilityNotice(
         targetVis === "public"
@@ -935,6 +948,8 @@ export default function GuideDrawerEditor({
       const res = await guideApi.unpublish(activeGuideId);
       setGuideMeta(res.guide);
       setDesiredVisibility("draft");
+      setConfirmUnpublishOpen(false);
+      setHasUnpublishedChanges(false);
       setVisibilityNotice(t("비공개(나만 보기)로 전환했습니다.", "Switched to private draft."));
       await onRefreshMyGuides();
     } catch (err) {
@@ -944,22 +959,23 @@ export default function GuideDrawerEditor({
     }
   };
 
-  // 작성 중 공개/링크 공유/비공개 선택 (이미 발행된 가이드는 즉시 반영, 초안은 발행 대상 설정 보존)
+  // 작성 중 공개/링크 공유/비공개 선택 (발행본을 비공개로 내릴 때는 확인 단계를 거쳐 실수로 내리는 것을 방지)
   const handleSelectVisibility = async (nextVis: GuideVisibility) => {
     setVisibilityNotice(null);
+    const currentlyPublished =
+      Boolean(guideMeta) &&
+      (guideMeta!.visibility === "public" || guideMeta!.visibility === "unlisted");
+    if (nextVis === "draft" && currentlyPublished) {
+      setConfirmUnpublishOpen(true);
+      return;
+    }
+    setConfirmUnpublishOpen(false);
     setDesiredVisibility(nextVis);
     if (nextVis !== "draft") {
       setPublishVisibility(nextVis);
     }
     if (!activeGuideId || !guideMeta) return;
-    const currentlyPublished =
-      guideMeta.visibility === "public" || guideMeta.visibility === "unlisted";
-    if (nextVis === "draft") {
-      if (currentlyPublished) {
-        await handleUnpublish();
-      }
-      return;
-    }
+    if (nextVis === "draft") return;
     if (currentlyPublished && guideMeta.visibility !== nextVis) {
       await handlePublish(nextVis);
     }
@@ -975,6 +991,8 @@ export default function GuideDrawerEditor({
       setActiveGuideId(null);
       setGuideMeta(null);
       setDoc(null);
+      setConfirmUnpublishOpen(false);
+      setHasUnpublishedChanges(false);
       await onRefreshMyGuides();
     } catch (err) {
       setErrorBanner(formatApiError(err, isKo));
@@ -1065,22 +1083,40 @@ export default function GuideDrawerEditor({
                 <span>{t("저장 오류 · 재시도", "Error · Retry")}</span>
               </button>
             ) : (
-              <span
-                className={`gd-save-pill ${
-                  saveStatus === "dirty"
-                    ? "is-dirty"
-                    : saveStatus === "saved"
-                      ? "is-saved"
-                      : ""
-                }`}
-              >
-                {saveStatus === "saving" && <Loader2 size={10} className="spin" />}
-                {saveStatus === "saving"
-                  ? t("저장 중", "Saving")
-                  : saveStatus === "dirty"
-                    ? t("미저장", "Unsaved")
-                    : t("저장됨", "Saved")}
-              </span>
+              (() => {
+                const pendingRepublish =
+                  saveStatus === "saved" && isPublished && hasUnpublishedChanges;
+                return (
+                  <span
+                    className={`gd-save-pill ${
+                      saveStatus === "dirty"
+                        ? "is-dirty"
+                        : pendingRepublish
+                          ? "is-pending-republish"
+                          : saveStatus === "saved"
+                            ? "is-saved"
+                            : ""
+                    }`}
+                    title={
+                      pendingRepublish
+                        ? t(
+                            "초안은 저장되었지만 공개본에는 아직 반영되지 않았습니다. 하단 [발행 관리 / 갱신]에서 재발행하세요.",
+                            "Draft changes are saved locally but not live yet. Republish below to update the published guide.",
+                          )
+                        : undefined
+                    }
+                  >
+                    {saveStatus === "saving" && <Loader2 size={10} className="spin" />}
+                    {saveStatus === "saving"
+                      ? t("저장 중", "Saving")
+                      : saveStatus === "dirty"
+                        ? t("미저장", "Unsaved")
+                        : pendingRepublish
+                          ? t("초안 저장됨 (재발행 필요)", "Draft saved (republish needed)")
+                          : t("저장됨", "Saved")}
+                  </span>
+                );
+              })()
             ))}
         </div>
 
@@ -1395,6 +1431,8 @@ export default function GuideDrawerEditor({
                         setActiveGuideId(null);
                         setDoc(null);
                         setGuideMeta(null);
+                        setConfirmUnpublishOpen(false);
+                        setHasUnpublishedChanges(false);
                       }}
                     >
                       {t("가이드 전환", "Switch")}
@@ -1491,6 +1529,35 @@ export default function GuideDrawerEditor({
                       </button>
                     </div>
                   </div>
+                  {confirmUnpublishOpen && isPublished && (
+                    <div className="gd-editor-vis-confirm" role="region" aria-label={t("비공개 전환 확인", "Confirm unpublish")}>
+                      <span>
+                        {t(
+                          "공개 중인 가이드를 비공개로 내릴까요?",
+                          "Unpublish this live guide to private?",
+                        )}
+                      </span>
+                      <div className="gd-editor-vis-confirm-actions">
+                        <button
+                          type="button"
+                          className="gd-btn-danger gd-btn-xs"
+                          disabled={publishing}
+                          onClick={() => void handleUnpublish()}
+                        >
+                          {publishing ? <Loader2 size={11} className="spin" /> : null}
+                          <span>{t("비공개 전환", "Unpublish")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="gd-btn-secondary gd-btn-xs"
+                          disabled={publishing}
+                          onClick={() => setConfirmUnpublishOpen(false)}
+                        >
+                          {t("취소", "Cancel")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {visibilityNotice ? (
                     <div className="gd-editor-vis-notice">{visibilityNotice}</div>
                   ) : !isPublished && desiredVisibility !== "draft" ? (

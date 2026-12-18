@@ -14745,6 +14745,30 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   line-height: 1.4;
 }
 
+/* 일회성 평문 API 토큰 미보관 상태에서 드로어 닫기/탭 전환 시 표시하는 인라인 경고 배너 */
+.mybuilds-token-leave-banner {
+  margin: 10px 14px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(232, 168, 68, 0.65);
+  background: rgba(196, 126, 28, 0.16);
+  color: #f8dfa8;
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.mybuilds-token-leave-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .mybuilds-list {
   flex: 1;
   overflow-y: auto;
@@ -15919,19 +15943,43 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   cursor: pointer;
 }
 
+/* 모바일 헤더 드로어 오버레이 및 반투명 백드롭 (100dvh 워크스페이스를 밀어내지 않도록 fixed 배치) */
+.site-mobile-backdrop {
+  display: none;
+  position: fixed;
+  top: 44px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 64;
+  background: rgba(4, 4, 8, 0.58);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
 .site-mobile-drawer {
   display: none;
+  position: fixed;
+  top: 44px;
+  left: 0;
+  right: 0;
+  max-height: calc(100dvh - 44px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  z-index: 65;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 14px 14px;
+  padding: 10px 14px calc(14px + env(safe-area-inset-bottom));
   background: rgba(12, 13, 19, 0.98);
   border-top: 1px solid rgba(255, 255, 255, 0.07);
   border-bottom: 1px solid rgba(214, 182, 124, 0.24);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
 }
 
 .site-mobile-link {
   display: flex;
   align-items: center;
+  gap: 8px;
   height: 40px;
   padding: 0 10px;
   border: 0;
@@ -15998,6 +16046,10 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 
   .site-mobile-menu-btn {
     display: inline-flex;
+  }
+
+  .site-mobile-backdrop {
+    display: block;
   }
 
   .site-mobile-drawer {

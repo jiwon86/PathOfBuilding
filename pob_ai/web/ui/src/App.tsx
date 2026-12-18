@@ -44,6 +44,7 @@ import { SiteHeader } from "./components/SiteHeader";
 import { isDbPath, removeBuildParams } from "./db/route";
 import { isDownloadPath } from "./desktopApp";
 import { reportPageview } from "./utils/pageMetrics";
+import { createEngagementMeter } from "./utils/engagementMetrics";
 import { guideApi } from "./guides/api";
 import { guideDetailPath, isGuidesPath, parseGuideRoute } from "./guides/route";
 import type { MyGuideSummary } from "./guides/types";
@@ -295,6 +296,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (overlayPairRoute) {
       reportPageview(window.location.pathname);
+      return createEngagementMeter().listen();
     }
   }, [overlayPairRoute]);
 
@@ -386,6 +388,11 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   const [state, setState] = useState<BuildState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("tree");
   const [address, setAddress] = useState(() => window.location.pathname + window.location.search);
+  // pushState/replaceState do not emit popstate. Keep the route observed by PV in sync.
+  const syncSessionAddress = (sessionId: string | null, pushHistory = false) => {
+    syncBrowserUrlForSession(sessionId, { pushHistory });
+    setAddress(window.location.pathname + window.location.search);
+  };
   const currentPathname = address.split("?")[0] || "/";
   useEffect(() => {
     reportPageview(currentPathname);
@@ -396,6 +403,13 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   const warOpen = isWarPath(currentPathname);
   const craftOpen = isCraftPath(currentPathname);
   const subAppOpen = dbOpen || guidesOpen || downloadOpen || warOpen || craftOpen;
+  const [engagement] = useState(createEngagementMeter);
+  const visibleBuild = subAppOpen ? null : state?.sessionId ?? null;
+  const visibleTab = visibleBuild ? activeTab : "tree";
+  useEffect(() => engagement.listen(), [engagement]);
+  useEffect(() => {
+    engagement.showWorkspace(visibleBuild, visibleTab);
+  }, [engagement, visibleBuild, visibleTab]);
   const guideRoute = useMemo(
     () => (guidesOpen ? parseGuideRoute(address) : null),
     [guidesOpen, address],
@@ -1083,7 +1097,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     setActiveTab(initialTab);
     setAdvisorOpen(autoRecommend);
     if (!isDbPath(window.location.pathname)) {
-      syncBrowserUrlForSession(next.sessionId, { pushHistory: opts?.pushHistory });
+      syncSessionAddress(next.sessionId, opts?.pushHistory);
     }
     setRecentBuilds(
       upsertRecentBuild(
@@ -1211,7 +1225,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
         err.status >= 500;
       // 429/5xx·네트워크 일시 장애 때는 #pob= 해시를 지우지 않고 재시도 경로를 유지한다.
       if (!activeSessionIdRef.current && !isTransient) {
-        syncBrowserUrlForSession(null);
+        syncSessionAddress(null);
       }
       setBannerError(formatApiError(err, isKo), {
         cause: err,
@@ -1268,7 +1282,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
           if (cancelled) return;
           // 404 등 복구 불가 시 홈 경로로 정리하되, 409/5xx 등 실제 오류 원인은 그대로 노출
           if (err instanceof ApiError && err.status === 404) {
-            syncBrowserUrlForSession(null);
+            syncSessionAddress(null);
           }
           setBannerError(
             err instanceof ApiError
@@ -1324,7 +1338,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
         !isWarPath(window.location.pathname) &&
         !isCraftPath(window.location.pathname)
       ) {
-        syncBrowserUrlForSession(finalState.sessionId);
+        syncSessionAddress(finalState.sessionId);
       }
       setRecentBuilds(
         upsertRecentBuild(
@@ -1374,7 +1388,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       !isWarPath(window.location.pathname) &&
       !isCraftPath(window.location.pathname)
     ) {
-      syncBrowserUrlForSession(state.sessionId);
+      syncSessionAddress(state.sessionId);
     }
     setRecentBuilds(
       upsertRecentBuild({
@@ -1915,8 +1929,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     resetTreeSync();
     sseRef.current?.close();
     configReqSeqRef.current += 1;
-    syncBrowserUrlForSession(null);
-    setAddress("/");
+    syncSessionAddress(null);
     latestStateRef.current = null;
     setState(null);
     setPresetManagerScope(null);
@@ -2433,8 +2446,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
         if (isNotFound) {
           // 사라진 세션 URL과 이전 빌드가 혼재하지 않도록 현재 활성 세션(또는 홈) URL로 맞춘다.
           const currentSid = latestStateRef.current?.sessionId ?? null;
-          syncBrowserUrlForSession(currentSid);
-          setAddress(window.location.pathname + window.location.search);
+          syncSessionAddress(currentSid);
         }
         setBannerError(formatApiError(err, isKo), {
           cause: err,
@@ -3297,6 +3309,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
             ) : !guideRoute.invalid && guideRoute.guideId ? (
               <GuideReaderPage
                 guideId={guideRoute.guideId}
+                onWorkspaceView={engagement.showWorkspace}
                 params={guideRoute.params}
                 auth={auth}
                 accountBuildCount={accountBuilds.length}

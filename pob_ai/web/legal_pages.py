@@ -119,7 +119,7 @@ _PRIVACY_BODY = f"""
     <li><strong>Google 로그인(선택 사항)</strong>: Google OAuth 2.0 기본 프로필 범위(<code>openid</code>, <code>email</code>, <code>profile</code>)를 통해 고유 식별자(<code>sub</code>), 이메일 주소, 표시 이름, 프로필 이미지 URL만 수집합니다. Gmail, Google Drive 등 다른 Google 서비스 데이터에는 일절 접근하지 않습니다.</li>
     <li><strong>빌드 저장 데이터</strong>: 사용자가 직접 작성하거나 가져온 Path of Building 빌드 데이터(XML 및 요약 수치).</li>
     <li><strong>필수 쿠키</strong>: 로그인 상태 유지(<code>pob_user_session</code>) 및 비로그인 세션 소유권 보호(<code>pob_session_owner</code>)를 위한 HttpOnly 보안 쿠키.</li>
-    <li><strong>익명 이용 통계</strong>: 서비스 안정성 및 오류 분석을 위해 개인을 식별할 수 없는 일일 회전 해시 기반의 집계 통계만 기록합니다.</li>
+    <li><strong>이용 통계</strong>는 매일 바뀌는 익명 방문자 키를 이용해 페이지 조회, 기능 사용, 빌드·가이드 탭 조회와 활성 이용 시간을 집계합니다. 활성 시간은 화면이 보이고 창에 포커스가 있을 때 마지막 조작 후 최대 30초까지 추정합니다. 탭·시간 통계에는 입력 내용, 포인터 좌표, 빌드 ID나 페이지 주소를 보내지 않습니다.</li>
     <li><strong>아이템 파싱 오류 진단 원문</strong>: 공식 게임 아이템 헤더가 확인된 붙여넣기가 오류로 실패한 경우에만 <code>Unique ID</code>·거래 메모·식별 정보를 제거한 정제 원문을 오류 해결 목적으로 기록합니다(비-아이템 클립보드는 저장하지 않습니다).</li>
   </ul>
   <p><em>English Summary:</em> When you optionally sign in with Google, POB AGENT requests only basic OpenID scopes (<code>openid</code>, <code>email</code>, <code>profile</code>) to receive your Google subject ID, email address, display name, and avatar URL. We do not access any other Google user data. We also store the PoB builds you create or save, use strictly necessary HttpOnly cookies for authentication and session ownership, and retain sanitized official game-item text (stripped of Unique IDs and notes) for up to 7 days solely when an item paste fails to parse.</p>
@@ -131,7 +131,9 @@ _PRIVACY_BODY = f"""
     <li>Google 계정 인증 및 PC·모바일 기기 간 <strong>내 빌드(My Builds)</strong> 영구 저장·이어서 편집·삭제 기능 제공</li>
     <li>공유된 빌드 링크(<code>/b/...</code>)의 원본 소유자 보호 및 무단 수정 방지</li>
     <li>서비스 장애 대응, 악성 트래픽 차단 및 계산 품질 개선</li>
+    <li>화면과 기능의 사용 빈도 및 활성 이용 시간을 분석해 사용성 개선</li>
   </ul>
+  <p>We use daily rotating visitor keys to measure page and tab views, feature usage and estimated active time. Tab and time reports contain counts and durations only, without input contents, pointer coordinates, build IDs or URLs.</p>
   <p>수집한 개인정보는 제3자에게 판매, 대여하거나 광고 타겟팅 목적으로 제공하지 않습니다.</p>
   <p><em>English Summary:</em> Your Google account details are used solely to authenticate you, associate your saved builds with your account so you can edit them across devices, and protect your builds from unauthorized edits. We never sell or share your personal data with third parties for advertising or profiling.</p>
 </section>

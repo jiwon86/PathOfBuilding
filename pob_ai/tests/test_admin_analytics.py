@@ -19,6 +19,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from pob_ai.web.admin_analytics import AnalyticsStore
+from pob_ai.web.admin_engagement import parse_engagement
 from pob_ai.web.http_policy import ClientLimits, UsageMetrics, is_bot_user_agent
 
 
@@ -166,7 +167,10 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"date": "2026-12-09", "uv": 3, "pv": 2, "recommends": 0, "imports": 1},
         {"date": "2026-12-10", "uv": 2, "pv": 2, "recommends": 1, "imports": 0},
     ]
-    assert overview["features"] == [
+    assert [
+        {key: row[key] for key in ("name", "count24h", "count7d")}
+        for row in overview["features"]
+    ] == [
         {"name": "import", "count24h": 1, "count7d": 1},
         {"name": "new", "count24h": 0, "count7d": 1},
         {"name": "recommend", "count24h": 1, "count7d": 1},
@@ -186,6 +190,69 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"name": "overlay_build_export", "count24h": 0, "count7d": 0},
         {"name": "craft_import", "count24h": 0, "count7d": 0},
     ]
+    by_feature = {row["name"]: row for row in overview["features"]}
+    assert by_feature["new"]["uv24h"] == 0
+    assert by_feature["new"]["uv7d"] == 1
+    assert by_feature["share_restore"]["uv7d"] == 0  # No peer.
+    assert by_feature["recommend"]["uv24h"] == 1
+
+
+def test_engagement_distinct_visitors_windows_and_retention(tmp_path: Path) -> None:
+    store = AnalyticsStore(tmp_path)
+    now = MIDNIGHT + 120
+    for stamp in (now - DAY - 1, now - 10, now):
+        store.record(peer="a", mobile=False, feature="import", now=stamp)
+        store.record_engagement(
+            peer="a",
+            samples=parse_engagement(
+                {
+                    "tree": {"views": 2, "activeMs": 3200},
+                    "skills": {"views": 1, "activeMs": 500},
+                }
+            ),
+            now=stamp,
+        )
+    store.record_engagement(
+        peer="b",
+        samples=parse_engagement({"site": {"views": 0, "activeMs": 1000}}),
+        now=now,
+    )
+    store.record_engagement(
+        peer="c",
+        samples=parse_engagement({"tree": {"views": 1, "activeMs": 0}}),
+        now=now,
+    )
+    overview = store.overview(now)
+    assert overview["summary"]["pv24h"] == 0
+    assert overview["summary"]["uv24h"] == 1
+    assert overview["features"][0] == {
+        "name": "import",
+        "count24h": 2,
+        "count7d": 3,
+        "uv24h": 1,
+        "uv7d": 2,
+    }
+    usage = overview["engagement"]
+    assert usage["activeUv24h"] == 2
+    assert usage["activeMs24h"] == 8400
+    assert usage["activeUv7d"] == 3
+    assert usage["activeMs7d"] == 12100
+    tabs = {row["screen"]: row for row in usage["tabs"]}
+    assert tabs["tree"] == {
+        "screen": "tree",
+        "views24h": 5,
+        "uv24h": 2,
+        "activeMs24h": 6400,
+        "views7d": 7,
+        "uv7d": 3,
+        "activeMs7d": 9600,
+    }
+    assert tabs["skills"]["views24h"] == 2
+    assert tabs["items"]["views7d"] == 0
+    assert store.overview(now + 8 * DAY)["engagement"]["activeMs7d"] == 0
+    store.overview(now + 15 * DAY)
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM engagement").fetchone() == (0,)
 
 
 def test_legacy_errors_and_only_marked_503s_are_split_without_visitor_data(

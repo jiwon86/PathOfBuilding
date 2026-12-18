@@ -46,6 +46,7 @@ import type {
   AdminUserSummary,
 } from "../types";
 import { AdminErrorsPanel } from "./AdminErrorsPanel";
+import { AdminEngagementPanel } from "./AdminEngagementPanel";
 import { AdminUpdatesPanel } from "./AdminUpdatesPanel";
 import { AdminUsersPanel } from "./AdminUsersPanel";
 import { BetaBadge } from "./BrandPrimitives";
@@ -72,7 +73,7 @@ const FEATURE_LABELS: Record<string, string> = {
   new: "새 빌드 시작",
   recommend: "빌드 추천 실행",
   sin_ask: "씬(Sin) 조언 질문",
-  share_restore: "공유 링크 복원 (#pob=)",
+  share_restore: "공유 빌드 불러오기",
   feedback: "버그 제보 · 건의 접수",
   item_compare: "아이템 단일 비교",
   item_compare_slots: "아이템 슬롯 비교",
@@ -1703,11 +1704,17 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               points={chartMode === "hourly" ? overview?.hourly ?? [] : overview?.daily ?? []}
               mode={chartMode}
             />
+            {overview?.engagement && <AdminEngagementPanel usage={overview.engagement} />}
           </div>
 
           <div className="admin-panel">
             <div className="admin-panel-head">
-              <h3>기능별 사용량 (24h / 7d)</h3>
+              <h3>기능별 실행 횟수 · 이용자 수</h3>
+            </div>
+            <div className="admin-usage-columns admin-subpanel-note">
+              <span>기능 · 막대는 24시간 실행량</span>
+              <span>24시간 건 / UV</span>
+              <span>7일 건 / UV</span>
             </div>
             <div className="admin-feature-list">
               {(overview?.features ?? []).length === 0 ? (
@@ -1717,11 +1724,10 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                   const pct = Math.round((f.count24h / maxFeature24h) * 100);
                   return (
                     <div key={f.name} className="admin-feature-row">
-                      <div className="admin-feature-meta">
+                      <div className="admin-usage-columns">
                         <span>{FEATURE_LABELS[f.name] ?? f.name}</span>
-                        <strong>
-                          {fmtNum(f.count24h)} <small>/ 7일 {fmtNum(f.count7d)}</small>
-                        </strong>
+                        <span>{fmtNum(f.count24h)} / <b>{fmtNum(f.uv24h)}</b></span>
+                        <span>{fmtNum(f.count7d)} / <b>{fmtNum(f.uv7d)}</b></span>
                       </div>
                       <div className="admin-feature-track">
                         <div className="admin-feature-fill" style={{ width: `${pct}%` }} />
@@ -1730,6 +1736,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                   );
                 })
               )}
+            </div>
+            <div className="admin-subpanel-note">
+              UV는 기능별로 같은 날의 중복 사용을 한 번만 세며, 한국시간 오전 9시에 새로 집계합니다.
             </div>
           </div>
         </section>

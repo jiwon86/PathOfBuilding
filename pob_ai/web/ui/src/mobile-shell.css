@@ -358,6 +358,48 @@
     flex-shrink: 0;
   }
 
+  /* 가이드 리더 서브바: 46px 단일 행에서 단계 선택기·가이드 토글·PoB 복사가 잘리지 않게 추천/링크복사는 드로어로 이동 */
+  .gd-reader-root .topbar-right {
+    min-width: 0;
+  }
+
+  .gd-reader-root .gd-reader-util-group,
+  .gd-reader-root .gd-subbar-label-desktop {
+    display: none;
+  }
+
+  .gd-reader-root .gd-subbar-label-mobile {
+    display: inline;
+  }
+
+  .gd-reader-root .gd-topbar-stage-select {
+    flex: 1 1 0;
+    min-width: 64px;
+    max-width: 148px;
+    height: 28px;
+  }
+
+  .gd-reader-root .gd-subbar-back-btn,
+  .gd-reader-root .topbar-guide-btn {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+
+  .gd-drawer-mobile-only {
+    display: inline-flex;
+  }
+
+  /* 모바일 풀스크린 드로어 헤더(360px~) 오버플로 방지: 패치 배지는 본문 히어로에 이미 노출되므로 생략 */
+  .gd-reader-drawer .gd-drawer-head-left .gd-patch-badge,
+  .gd-reader-drawer .gd-subbar-label-desktop {
+    display: none;
+  }
+
+  .gd-reader-drawer .gd-subbar-label-mobile {
+    display: inline;
+  }
+
   .topbar-advisor-btn {
     height: 30px;
     padding: 0 9px;

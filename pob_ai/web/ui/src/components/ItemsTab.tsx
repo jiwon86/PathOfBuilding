@@ -20,6 +20,7 @@ import type {
   PresetScope,
   SelectPresetRequest,
   SlotBaseEntry,
+  SlotCompareEntry,
   SlotEntry,
   SlotMeta,
   SlotRuneEntry,
@@ -408,6 +409,14 @@ export const ItemsTab: React.FC<Props> = ({
   const [copiedRaw, setCopiedRaw] = useState(false);
   const copiedRawTimerRef = useRef<number | null>(null);
   const [rawPaste, setRawPaste] = useState("");
+  // 슬롯 붙여넣기 탭에서 덮어쓰기 전 1줄 비교 미리보기 상태
+  const [pasteCompare, setPasteCompare] = useState<{
+    raw: string;
+    loading: boolean;
+    error: string | null;
+    entry: SlotCompareEntry | null;
+  } | null>(null);
+  const pasteCompareSeqRef = useRef(0);
   const [targetRuneSockets, setTargetRuneSockets] = useState(0);
   const [runeSelection, setRuneSelection] = useState<string[]>([]);
   const [activeRuneSlotIdx, setActiveRuneSlotIdx] = useState(0);
@@ -748,6 +757,8 @@ export const ItemsTab: React.FC<Props> = ({
     setPendingUnique(null);
     setCraftingTarget(null);
     setLoadingUniqueKey(null);
+    setPasteCompare(null);
+    pasteCompareSeqRef.current += 1;
     setCopiedRaw(false);
     if (copiedRawTimerRef.current !== null) {
       window.clearTimeout(copiedRawTimerRef.current);
@@ -1144,8 +1155,8 @@ export const ItemsTab: React.FC<Props> = ({
     return equipmentSlotLabel(slotName, lang);
   };
 
-  // 유니크 검색 목록에서 항목 클릭 시 (title+baseName 쌍으로 Grand Spectrum 3종 구분) 변형 여부 조회
-  // 조회 실패 시 임의 변형 장착을 막기 위해 오류를 명시 보고하고 기존 장비·트리를 보존
+  // 유니크 검색 목록에서 항목 클릭 시 (title+baseName 쌍으로 Grand Spectrum 3종 구분) 상세·가변 롤·변형 미리보기를 연다.
+  // 조회 실패 시 임의 변형 장착을 막기 위해 오류를 명시 보고하고 기존 장비·트리를 보존한다.
   const handleSelectUniqueCandidate = async (title: string, baseName: string) => {
     const key = `${title}:${baseName}`;
     if (busy || loadingUniqueKey) return;
@@ -1162,13 +1173,53 @@ export const ItemsTab: React.FC<Props> = ({
     } finally {
       if (request === candidateRequest.current) setLoadingUniqueKey(null);
     }
-    if (compact || hasConfigurableVariants(uniqueItem)) {
-      setPendingUnique(uniqueItem);
-      return;
+    setPendingUnique(uniqueItem);
+  };
+
+  // 슬롯 붙여넣기 탭에서 덮어쓰기 전 현재 슬롯과의 DPS/EHP 변화를 비파괴 미리보기로 확인한다.
+  const handlePreviewPasteSlot = async () => {
+    const raw = rawPaste.trim();
+    if (!raw || busy) return;
+    const seq = ++pasteCompareSeqRef.current;
+    setPasteCompare({ raw: rawPaste, loading: true, error: null, entry: null });
+    try {
+      const res = await api.compareItemSlots(state.sessionId, {
+        raw: rawPaste,
+        slots: [selectedSlot],
+        expectedRevision: state.history?.revision,
+      });
+      if (seq !== pasteCompareSeqRef.current) return;
+      const entry = res.results.find((r) => r.slot === selectedSlot) ?? res.results[0] ?? null;
+      if (!entry) {
+        setPasteCompare({
+          raw: rawPaste,
+          loading: false,
+          error: t("이 슬롯에 비교 결과를 생성하지 못했습니다.", "Could not compare against this slot."),
+          entry: null,
+        });
+        return;
+      }
+      if (!entry.ok) {
+        setPasteCompare({
+          raw: rawPaste,
+          loading: false,
+          error:
+            entry.errorMessage ||
+            t("현재 슬롯에 장착할 수 없는 아이템입니다.", "This item cannot be equipped in the selected slot."),
+          entry: null,
+        });
+        return;
+      }
+      setPasteCompare({ raw: rawPaste, loading: false, error: null, entry });
+    } catch (err) {
+      if (seq !== pasteCompareSeqRef.current) return;
+      setPasteCompare({
+        raw: rawPaste,
+        loading: false,
+        error: formatApiError(err, isKo),
+        entry: null,
+      });
     }
-    await runAction(() =>
-      api.equipItem(state.sessionId, { slot: selectedSlot, unique: title, baseName }),
-    );
   };
 
   const handleEquipPendingUnique = (selection: UniqueVariantSelection) => {
@@ -2617,33 +2668,51 @@ export const ItemsTab: React.FC<Props> = ({
                 )}
               </div>
 
-              {/* 변형이 있는 고유 주얼·유니크 선택 시 인라인 변형 피커 노출 */}
+              {/* 고유 주얼·유니크 선택 시 데스크톱·모바일 공통 미리보기·가변 롤·변형 피커 노출 */}
               {pendingUnique && (
                 <TabDetailSurface compact={compact} label={t("장비 비교", "Compare equipment")} onClose={() => setPendingUnique(null)}>
-                  {compact && (
-                    <div className="equipment-comparison">
-                      <div className="drawer-head">
-                        <strong className="drawer-title">{t("장비 비교", "Compare equipment")} · {slotLabel(selectedSlot)}</strong>
-                        <button type="button" className="drawer-close-btn" aria-label={t("비교 닫기", "Close comparison")} onClick={() => setPendingUnique(null)}>
-                          <X size={18} />
-                        </button>
-                      </div>
-                      {mergedSelectedItem ? (
-                        <details>
-                          <summary>{t("현재 장비", "Equipped")} · {translateItemName(state.game, mergedSelectedItem.name).text}</summary>
-                          <PoeItemTooltip game={state.game} item={mergedSelectedItem} slotName={selectedSlot} playerContext={playerContext} />
-                        </details>
-                      ) : <p>{t("현재 비어 있는 슬롯", "Currently empty slot")}</p>}
-                      <h4>{t("교체 후보", "Candidate")}</h4>
-                      <PoeItemTooltip
-                        game={state.game}
-                        item={pendingUnique}
-                        slotName={selectedSlot}
-                        playerContext={playerContext}
-                        rollEditor={pendingRollEditor}
-                      />
+                  <div
+                    className="equipment-comparison"
+                    style={
+                      !compact
+                        ? {
+                            marginTop: 8,
+                            padding: 10,
+                            border: "1px solid var(--border)",
+                            borderRadius: 6,
+                            background: "rgba(12, 11, 16, 0.72)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }
+                        : undefined
+                    }
+                  >
+                    <div className="drawer-head">
+                      <strong className="drawer-title">
+                        {compact
+                          ? `${t("장비 비교", "Compare equipment")} · ${slotLabel(selectedSlot)}`
+                          : `${t("장착 전 미리보기", "Preview Before Equipping")} · ${slotLabel(selectedSlot)}`}
+                      </strong>
+                      <button type="button" className="drawer-close-btn" aria-label={t("비교 닫기", "Close comparison")} onClick={() => setPendingUnique(null)}>
+                        <X size={18} />
+                      </button>
                     </div>
-                  )}
+                    {compact && (mergedSelectedItem ? (
+                      <details>
+                        <summary>{t("현재 장비", "Equipped")} · {translateItemName(state.game, mergedSelectedItem.name).text}</summary>
+                        <PoeItemTooltip game={state.game} item={mergedSelectedItem} slotName={selectedSlot} playerContext={playerContext} />
+                      </details>
+                    ) : <p>{t("현재 비어 있는 슬롯", "Currently empty slot")}</p>)}
+                    {compact && <h4>{t("교체 후보", "Candidate")}</h4>}
+                    <PoeItemTooltip
+                      game={state.game}
+                      item={pendingUnique}
+                      slotName={selectedSlot}
+                      playerContext={playerContext}
+                      rollEditor={pendingRollEditor}
+                    />
+                  </div>
                   {hasConfigurableVariants(pendingUnique) ? (
                     <UniqueVariantPicker
                       key={`new:${selectedSlot}:${pendingUnique.title}:${pendingUnique.baseName ?? ""}`}
@@ -2655,9 +2724,16 @@ export const ItemsTab: React.FC<Props> = ({
                       onCancel={() => setPendingUnique(null)}
                     />
                   ) : (
-                    <button type="button" className="btn btn-gold compare-equip" disabled={busy} onClick={() => handleEquipPendingUnique({})}>
-                      {t("이 슬롯에 장착", "Equip to Slot")}
-                    </button>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 8 }}>
+                      {!compact && (
+                        <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setPendingUnique(null)}>
+                          {t("취소", "Cancel")}
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-gold compare-equip" disabled={busy} onClick={() => handleEquipPendingUnique({})}>
+                        {t("이 슬롯에 장착", "Equip to Slot")}
+                      </button>
+                    </div>
                   )}
                 </TabDetailSurface>
               )}
@@ -2829,26 +2905,121 @@ export const ItemsTab: React.FC<Props> = ({
                   "Paste in-game Ctrl+C or Ctrl+Alt+C item text (Korean & English supported)...",
                 )}
                 value={rawPaste}
-                onChange={(e) => setRawPaste(e.target.value)}
+                onChange={(e) => {
+                  setRawPaste(e.target.value);
+                  if (pasteCompare) {
+                    pasteCompareSeqRef.current += 1;
+                    setPasteCompare(null);
+                  }
+                }}
               />
-              <button
-                type="button"
-                className="btn btn-gold btn-sm"
-                style={{ alignSelf: "flex-end" }}
-                disabled={busy || !rawPaste.trim()}
-                onClick={() =>
-                  void runAction(async () => {
-                    const next = await api.equipItem(state.sessionId, {
-                      slot: selectedSlot,
-                      raw: rawPaste,
-                    });
-                    setRawPaste("");
-                    return next;
-                  })
-                }
-              >
-                {t("이 슬롯에 장착", "Equip to Slot")}
-              </button>
+              {pasteCompare && pasteCompare.raw === rawPaste && (
+                pasteCompare.loading ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 6 }}>
+                    <Loader2 size={13} className="spin" />
+                    <span>{t("현재 슬롯과 변화량 비교 중…", "Comparing against current slot…")}</span>
+                  </div>
+                ) : pasteCompare.error ? (
+                  <div className="error-banner" role="alert" style={{ fontSize: 12 }}>
+                    {pasteCompare.error}
+                  </div>
+                ) : pasteCompare.entry?.delta ? (() => {
+                  const d = pasteCompare.entry.delta;
+                  const fmtPct = (pct: number | null, flat: number) => {
+                    if (typeof pct === "number" && Number.isFinite(pct) && Math.abs(pct) >= 0.05) {
+                      return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+                    }
+                    if (Math.abs(flat) >= 0.5) {
+                      return `${flat >= 0 ? "+" : ""}${Math.round(flat).toLocaleString()}`;
+                    }
+                    return "0%";
+                  };
+                  const dpsLabel = fmtPct(d.dpsPct, d.dps);
+                  const ehpLabel = fmtPct(d.ehpPct, d.ehp);
+                  return (
+                    <div
+                      role="status"
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "7px 10px",
+                        borderRadius: 4,
+                        border: "1px solid rgba(200, 165, 103, 0.35)",
+                        background: "rgba(18, 16, 22, 0.85)",
+                        fontSize: 12,
+                      }}
+                    >
+                      <span>
+                        <strong>{slotLabel(selectedSlot)}</strong>:{" "}
+                        <span className={d.dps > 0 ? "delta-pos" : d.dps < 0 ? "delta-neg" : ""}>
+                          DPS {dpsLabel}
+                        </span>
+                        {" · "}
+                        <span className={d.ehp > 0 ? "delta-pos" : d.ehp < 0 ? "delta-neg" : ""}>
+                          EHP {ehpLabel}
+                        </span>
+                        {pasteCompare.entry.displaced.length > 0 && (
+                          <span style={{ color: "#f6c478", marginLeft: 8 }}>
+                            ({t(
+                              `${pasteCompare.entry.displaced.map(slotLabel).join(", ")} 해제됨`,
+                              `empties ${pasteCompare.entry.displaced.map(slotLabel).join(", ")}`,
+                            )})
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => openItemCompare(rawPaste)}
+                      >
+                        {t("전체 비교 모달", "Full Compare")}
+                      </button>
+                    </div>
+                  );
+                })() : null
+              )}
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !rawPaste.trim() || Boolean(pasteCompare?.loading)}
+                  onClick={() => void handlePreviewPasteSlot()}
+                >
+                  {pasteCompare?.loading && <Loader2 size={12} className="spin" />}
+                  {t("현재 슬롯 비교", "Preview Delta")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !rawPaste.trim()}
+                  onClick={() => openItemCompare(rawPaste)}
+                >
+                  <ClipboardPaste size={12} /> {t("시세 · 비교 모달", "Price & Compare")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-gold btn-sm"
+                  disabled={busy || !rawPaste.trim()}
+                  onClick={() =>
+                    void runAction(async () => {
+                      const next = await api.equipItem(state.sessionId, {
+                        slot: selectedSlot,
+                        raw: rawPaste,
+                      });
+                      setRawPaste("");
+                      setPasteCompare(null);
+                      return next;
+                    })
+                  }
+                >
+                  {currentSlotEntry?.item
+                    ? t("이 슬롯 덮어쓰기 장착", "Overwrite Slot")
+                    : t("이 슬롯에 장착", "Equip to Slot")}
+                </button>
+              </div>
               {isWindowsDesktopBrowser() && (
                 <a href={DOWNLOAD_ROUTE_PATH} className="items-desktop-tip">
                   <Monitor size={13} className="items-desktop-tip-icon" aria-hidden="true" />

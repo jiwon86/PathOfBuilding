@@ -1708,6 +1708,24 @@ export interface AdminFeatureUsage {
   name: string;
   count24h: number;
   count7d: number;
+  uv24h: number;
+  uv7d: number;
+}
+
+export interface AdminEngagement {
+  activeUv24h: number;
+  activeUv7d: number;
+  activeMs24h: number;
+  activeMs7d: number;
+  tabs: {
+    screen: string;
+    views24h: number;
+    views7d: number;
+    uv24h: number;
+    uv7d: number;
+    activeMs24h: number;
+    activeMs7d: number;
+  }[];
 }
 
 export interface AdminDbSectionUsage {
@@ -1991,6 +2009,7 @@ export interface AdminOverview {
   hourly: AdminTrafficPoint[];
   daily: AdminTrafficPoint[];
   features: AdminFeatureUsage[];
+  engagement?: AdminEngagement;
   dbUsage?: AdminDbUsage;
   craftUsage?: AdminCraftUsage;
   countries?: AdminCountryUsage;

@@ -93,6 +93,7 @@ import "./guides.css";
 
 export interface GuideReaderPageProps {
   guideId: string;
+  onWorkspaceView: (workspace: string | null, tab: WorkspaceTabId) => void;
   params: URLSearchParams;
   auth: AuthStatus | null;
   accountBuildCount?: number;
@@ -163,6 +164,7 @@ function resolveSafeHttpUrl(raw?: string | null): { href: string; host: string }
 
 export default function GuideReaderPage({
   guideId,
+  onWorkspaceView,
   params,
   auth,
   onNavigate,
@@ -180,9 +182,8 @@ export default function GuideReaderPage({
 
   // PoB 워크스페이스와 동일한 탭·좌측 스탯 시트·우측 접이식 가이드 패널 상태
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>("tree");
-  const [guidePanelOpen, setGuidePanelOpen] = useState<boolean>(() =>
-    typeof window === "undefined" ? true : window.innerWidth > 860,
-  );
+  // 모바일·태블릿(<=1100px)에서도 첫 진입 시 가이드 개요·단계 본문이 먼저 보이도록 기본 펼침 상태로 연다.
+  const [guidePanelOpen, setGuidePanelOpen] = useState<boolean>(true);
   const {
     width: drawerWidth,
     dragging: drawerDragging,
@@ -264,6 +265,11 @@ export default function GuideReaderPage({
   const guide = detail?.guide.guideId === guideId ? detail.guide : null;
   const doc = guide?.document ?? null;
   const stages: GuideStage[] = doc?.stages ?? [];
+
+  useEffect(() => {
+    if (!loading && !error && doc) onWorkspaceView(`guide:${guideId}`, activeTab);
+  }, [loading, error, doc, guideId, activeTab, onWorkspaceView]);
+  useEffect(() => () => onWorkspaceView(null, "tree"), [guideId, onWorkspaceView]);
 
   // 가이드 상세(/g/<id>)는 단일 정규 URL 정책(guides_api.py)을 따르며 이전 경로의 hreflang="ja" 잔류를 제거한다.
   useEffect(() => {
@@ -721,7 +727,7 @@ export default function GuideReaderPage({
         <div className="topbar-right">
           <button
             type="button"
-            className={`btn btn-sm topbar-guide-btn ${guidePanelOpen ? "btn-gold-active" : "btn-gold"}`}
+            className={`btn btn-sm topbar-guide-btn gd-subbar-toggle-btn ${guidePanelOpen ? "btn-gold-active" : "btn-gold"}`}
             onClick={() => handleToggleGuidePanel()}
             aria-expanded={guidePanelOpen}
             title={
@@ -731,13 +737,16 @@ export default function GuideReaderPage({
             }
           >
             {guidePanelOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-            <span>{guidePanelOpen ? t("가이드 닫기", "Hide Guide") : t("가이드 열기", "Open Guide")}</span>
+            <span className="gd-subbar-label-desktop">
+              {guidePanelOpen ? t("가이드 닫기", "Hide Guide") : t("가이드 열기", "Open Guide")}
+            </span>
+            <span className="gd-subbar-label-mobile">{t("가이드", "Guide")}</span>
           </button>
 
           {activeStage && activeSnapshot?.hasCopyableXml && guide.visibility !== "draft" && (
             <button
               type="button"
-              className="btn btn-sm btn-gold topbar-guide-btn"
+              className="btn btn-sm btn-gold topbar-guide-btn gd-subbar-fork-btn"
               disabled={forking}
               onClick={() => void handleForkCurrentStage(false)}
               title={t(
@@ -746,7 +755,8 @@ export default function GuideReaderPage({
               )}
             >
               {forking ? <Loader2 size={13} className="spin" /> : <GitFork size={13} />}
-              <span>{t("내 PoB로 복사", "Copy to PoB")}</span>
+              <span className="gd-subbar-label-desktop">{t("내 PoB로 복사", "Copy to PoB")}</span>
+              <span className="gd-subbar-label-mobile">{t("PoB 복사", "Copy")}</span>
             </button>
           )}
 
@@ -769,7 +779,7 @@ export default function GuideReaderPage({
             </button>
           )}
 
-          <div className="topbar-icon-group topbar-util-group">
+          <div className="topbar-icon-group topbar-util-group gd-reader-util-group">
             <button
               type="button"
               className={`topbar-icon-btn gd-topbar-like-btn ${guide.likedByMe ? "is-liked" : ""}`}
@@ -1294,17 +1304,61 @@ export default function GuideReaderPage({
                 {guide.patchVersion && <span className="gd-patch-badge">{guide.patchVersion}</span>}
               </div>
               <div className="gd-drawer-head-actions">
+                {activeStage && activeSnapshot?.hasCopyableXml && guide.visibility !== "draft" && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold gd-drawer-fork-btn"
+                    disabled={forking}
+                    onClick={() => void handleForkCurrentStage(false)}
+                    title={t(
+                      "현재 단계 빌드를 내 PoB 세션으로 복제해 바로 수정·계산합니다",
+                      "Copy this stage into an editable PoB session",
+                    )}
+                  >
+                    {forking ? <Loader2 size={12} className="spin" /> : <GitFork size={12} />}
+                    <span className="gd-subbar-label-desktop">{t("내 PoB로 복사", "Copy to PoB")}</span>
+                    <span className="gd-subbar-label-mobile">{t("PoB 복사", "Copy")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`gd-icon-btn gd-drawer-mobile-like gd-drawer-mobile-only ${guide.likedByMe ? "is-liked" : ""}`}
+                  disabled={liking || Boolean(detail?.canEdit) || guide.visibility === "draft"}
+                  title={
+                    detail?.canEdit
+                      ? t("작성자 본인의 가이드는 추천할 수 없습니다", "You cannot like your own guide")
+                      : guide.visibility === "draft"
+                        ? t("발행된 가이드만 추천할 수 있습니다", "Only published guides can be liked")
+                        : t("이 가이드 추천하기", "Like this guide")
+                  }
+                  aria-label={t("이 가이드 추천하기", "Like this guide")}
+                  aria-pressed={guide.likedByMe}
+                  onClick={() => void handleToggleLike()}
+                >
+                  <Heart size={13} fill={guide.likedByMe ? "currentColor" : "none"} />
+                  <span>{guide.likes.toLocaleString()}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`gd-icon-btn gd-drawer-mobile-only ${copiedLink ? "is-copied" : ""}`}
+                  title={copiedLink ? t("링크 복사됨", "Copied") : t("현재 단계 가이드 링크 복사", "Copy stage link")}
+                  aria-label={t("가이드 링크 복사", "Copy guide link")}
+                  onClick={() => void handleCopyGuideLink()}
+                >
+                  {copiedLink ? <Check size={14} /> : <Copy size={14} />}
+                </button>
                 <button
                   type="button"
                   className="gd-icon-btn"
                   title={t("가이드 목록 보기", "All Guides")}
-                  onClick={() => onNavigate("/guides")}
+                  aria-label={t("가이드 목록 보기", "All Guides")}
+                  onClick={() => onNavigate(backToGuidesUrl)}
                 >
                   <ArrowLeft size={14} />
                 </button>
                 <button
                   type="button"
-                  className="gd-icon-btn topbar-desktop-only"
+                  className="gd-icon-btn gd-drawer-wide-btn"
                   title={guidePanelWide ? t("기본 폭으로", "Default width") : t("넓게 읽기", "Wide reader")}
                   onClick={toggleGuidePanelWide}
                 >
@@ -1312,8 +1366,9 @@ export default function GuideReaderPage({
                 </button>
                 <button
                   type="button"
-                  className="gd-icon-btn"
+                  className="gd-icon-btn gd-drawer-close-btn"
                   title={t("가이드 패널 닫기 (전체 PoB 뷰)", "Close guide panel")}
+                  aria-label={t("가이드 패널 닫기 (PoB 뷰 보기)", "Close guide panel to view PoB")}
                   onClick={() => handleToggleGuidePanel(false)}
                 >
                   <X size={15} />
@@ -1322,6 +1377,21 @@ export default function GuideReaderPage({
             </header>
 
             <div ref={drawerScrollRef} className="gd-drawer-body gd-reader-drawer-body">
+              {forkError && (
+                <div className="gd-reader-notice-wrap">
+                  <div className="gd-notice is-error" role="alert">
+                    <span>{forkError}</span>
+                    <button
+                      type="button"
+                      className="gd-icon-btn"
+                      aria-label={t("오류 닫기", "Dismiss error")}
+                      onClick={() => setForkError(null)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              )}
               {detail?.canEdit && (guide.visibility === "draft" || detail.hasUnpublishedChanges) && (
                 <div className="gd-reader-notice-wrap">
                   <div className="gd-notice is-warn">

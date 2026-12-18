@@ -74,6 +74,7 @@ from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
 from .admin_craft_usage import CRAFT_COUNT_MAX, CRAFT_EVENTS, CRAFT_GAMES
 from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
+from .admin_engagement import parse_engagement
 from .admin_error_logs import (
     EmptyWeaponSwapTracker,
     attach_item_clipboard,
@@ -1979,19 +1980,21 @@ def create_app(
     async def get_db_socketable_ep(request: Request) -> Response:
         return await _db_detail_response(request, "socketables")
 
-    async def record_pageview_ep(request: Request) -> Response:
+    async def read_browser_metric(
+        request: Request, kind: Literal["pageview", "engagement"], *, limit: int
+    ) -> dict[str, Any] | Response:
         request.state.skip_usage_metrics = True
         scheme = "https" if public_mode else limits.scheme(request)
         if (
             len(request.headers.getlist("origin")) != 1
             or not same_origin(request, scheme)
             or request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"])
-            or request.headers.getlist("x-pob-pageview") != ["1"]
+            or request.headers.getlist(f"x-pob-{kind}") != ["1"]
         ):
             return _error_response(
-                "페이지 조회 요청을 확인할 수 없습니다", 403, code="origin_forbidden"
+                "이용 통계 요청을 확인할 수 없습니다", 403, code="origin_forbidden"
             )
-        if limited := limits.check(request, "pageview"):
+        if limited := limits.check(request, kind):
             return limited
         content_types = request.headers.getlist("content-type")
         if (
@@ -1999,26 +2002,51 @@ def create_app(
             or content_types[0].partition(";")[0].strip().lower() != "application/json"
         ):
             return _error_response(
-                "페이지 조회 요청은 application/json이어야 합니다", 415
+                "이용 통계 요청은 application/json이어야 합니다", 415
             )
         try:
-            body = await read_json_body(request, limit=256, reject_duplicate_keys=True)
+            body = await read_json_body(
+                request, limit=limit, reject_duplicate_keys=True
+            )
         except JsonBodyError as exc:
             return _error_response(str(exc.detail), exc.status_code)
-        if (
-            not isinstance(body, dict)
-            or set(body) != {"page"}
-            or body["page"]
-            not in (
-                "home",
-                "build",
-                "db",
-                "craft",
-                "war",
-                "guides",
-                "download",
-                "overlay_pair",
-            )
+        if not isinstance(body, dict):
+            return _error_response("이용 통계 요청 형식이 올바르지 않습니다")
+        return body
+
+    async def record_engagement_ep(request: Request) -> Response:
+        body = await read_browser_metric(request, "engagement", limit=512)
+        if isinstance(body, Response):
+            return body
+        try:
+            samples = parse_engagement(body)
+        except ValueError:
+            return _error_response("화면 이용 통계 요청 형식이 올바르지 않습니다")
+        if not is_bot_request(request):
+            try:
+                await asyncio.to_thread(
+                    analytics.record_engagement,
+                    peer=limits.peer(request),
+                    samples=samples,
+                )
+            except (OSError, sqlite3.Error, ValueError):
+                _LOG.exception("Could not persist screen engagement")
+                return _error_response("화면 이용 통계를 저장할 수 없습니다", 503)
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    async def record_pageview_ep(request: Request) -> Response:
+        body = await read_browser_metric(request, "pageview", limit=256)
+        if isinstance(body, Response):
+            return body
+        if set(body) != {"page"} or body["page"] not in (
+            "home",
+            "build",
+            "db",
+            "craft",
+            "war",
+            "guides",
+            "download",
+            "overlay_pair",
         ):
             return _error_response("페이지 조회 요청 형식이 올바르지 않습니다")
         # 페이지 분류는 검증에만 사용하며 URL·식별자 없이 기존 집계에 한 번만 기록한다.
@@ -4542,6 +4570,7 @@ def create_app(
         Route("/api/craft/{game}/events", record_craft_events_ep, methods=["POST"]),
         Route("/api/craft/import", craft_import_ep, methods=["POST"]),
         Route("/api/metrics/pageview", record_pageview_ep, methods=["POST"]),
+        Route("/api/metrics/engagement", record_engagement_ep, methods=["POST"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
         Route("/api/db/{game}/skills-lookup", get_db_skills_lookup_ep, methods=["GET"]),
         Route("/api/db/{game}/affixes", get_db_affixes_ep, methods=["GET"]),

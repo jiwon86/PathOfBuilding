@@ -691,7 +691,15 @@ export const SkillsTab: React.FC<Props> = ({
     if (drawer && "groupIndex" in drawer && drawer.groupIndex === target.index) {
       setDrawer(null);
     }
-    sendGroupReplacement(remaining, 1);
+    const prevMain = state.skills.mainSocketGroup;
+    // 삭제 대상이 주력 그룹 앞이면 인덱스를 1 당기고, 주력 그룹 자체를 삭제한 경우에만 남은 범위로 보정한다.
+    const nextMain =
+      target.index < prevMain
+        ? Math.max(1, prevMain - 1)
+        : target.index === prevMain
+          ? Math.max(1, Math.min(prevMain, remaining.length))
+          : prevMain;
+    sendGroupReplacement(remaining, nextMain);
   };
 
   const openPickSupport = (groupIndex: number, replaceIndex?: number) => {
@@ -939,7 +947,7 @@ export const SkillsTab: React.FC<Props> = ({
             {readOnly
               ? t("소켓에 마우스를 올리거나 클릭하면 스킬·보조 젬 상세 툴팁을 볼 수 있습니다.", "Hover or click any socket to inspect gem tooltips.")
               : compact
-                ? t("젬을 탭해 상세 정보와 장착 옵션을 확인하세요.", "Tap a gem for details and socket options.")
+                ? t("젬을 탭해 상세 확인 · 하단 버튼으로 활성/비활성 전환", "Tap a gem for details · use On/Off below to toggle")
                 : t(
                     "소켓 클릭: 상세·교체 · 우클릭: 보조 활성 토글",
                     "Click socket: inspect/swap · Right-click: toggle support",
@@ -1210,6 +1218,57 @@ export const SkillsTab: React.FC<Props> = ({
                               drawer.groupIndex === grp.index &&
                               drawer.replaceIndex === gemIdx + 1);
                           const isUnsupported = gem.support && gem.supported === false;
+                          const canToggleGem =
+                            !readOnly && !(grp.source && (!isPoe2 || grp.noSupports || !gem.support));
+                          const socketButton = (
+                            <button
+                              type="button"
+                              className={`support-socket-cell color-${gem.isLineage ? "lineage" : col} ${!gem.enabled ? "is-off" : ""} ${isUnsupported ? "is-unsupported" : ""} ${isSelected ? "is-selected" : ""}`}
+                              onClick={() => openInspect(grp.index, gemIdx)}
+                              aria-haspopup={compact ? "dialog" : undefined}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                if (compact || !canToggleGem || busy) return;
+                                sendGemPatch({
+                                  group: grp.index,
+                                  index: gemIdx + 1,
+                                  enabled: !gem.enabled,
+                                });
+                              }}
+                              onMouseEnter={(e) => triggerEquippedHover(gem, e.currentTarget)}
+                              onMouseLeave={scheduleHideHover}
+                            >
+                              <div className="support-socket-ring">
+                                <GemIconBadge
+                                  iconUrl={resolveGemIcon(gem)}
+                                  color={col}
+                                  support={gem.support}
+                                  isLineage={gem.isLineage}
+                                  size="lg"
+                                  brokenSet={brokenIcons}
+                                  onBroken={markBrokenIcon}
+                                />
+                                {isUnsupported && (
+                                  <span
+                                    className="support-warn-dot"
+                                    title={t(
+                                      "이 스킬에 적용되지 않는 보조 젬",
+                                      "Does not support this active skill",
+                                    )}
+                                  >
+                                    !
+                                  </span>
+                                )}
+                                {gem.isLineage && (
+                                  <span className="support-lineage-dot" title="Lineage" />
+                                )}
+                              </div>
+                              <span className="support-socket-caption">
+                                {translateGem(state.game, gem.name).text}
+                              </span>
+                              {!gem.support && <span className="skill-tag-pill is-linked-active">{activeBadge(gem)}</span>}
+                            </button>
+                          );
 
                           return (
                             <React.Fragment key={`${gem.name}-${gemIdx}`}>
@@ -1217,54 +1276,55 @@ export const SkillsTab: React.FC<Props> = ({
                                 className={`support-link-conduit ${!gem.enabled || isUnsupported ? "is-dim" : ""}`}
                                 aria-hidden="true"
                               />
-                              <button
-                                type="button"
-                                className={`support-socket-cell color-${gem.isLineage ? "lineage" : col} ${!gem.enabled ? "is-off" : ""} ${isUnsupported ? "is-unsupported" : ""} ${isSelected ? "is-selected" : ""}`}
-                                onClick={() => openInspect(grp.index, gemIdx)}
-                                aria-haspopup={compact ? "dialog" : undefined}
-                                onContextMenu={(e) => {
-                                  e.preventDefault();
-                                  if (compact || readOnly) return;
-                                  if (busy || (grp.source && (!isPoe2 || grp.noSupports || !gem.support))) return;
-                                  sendGemPatch({
-                                    group: grp.index,
-                                    index: gemIdx + 1,
-                                    enabled: !gem.enabled,
-                                  });
-                                }}
-                                onMouseEnter={(e) => triggerEquippedHover(gem, e.currentTarget)}
-                                onMouseLeave={scheduleHideHover}
-                              >
-                                <div className="support-socket-ring">
-                                  <GemIconBadge
-                                    iconUrl={resolveGemIcon(gem)}
-                                    color={col}
-                                    support={gem.support}
-                                    isLineage={gem.isLineage}
-                                    size="lg"
-                                    brokenSet={brokenIcons}
-                                    onBroken={markBrokenIcon}
-                                  />
-                                  {isUnsupported && (
-                                    <span
-                                      className="support-warn-dot"
-                                      title={t(
-                                        "이 스킬에 적용되지 않는 보조 젬",
-                                        "Does not support this active skill",
-                                      )}
-                                    >
-                                      !
-                                    </span>
-                                  )}
-                                  {gem.isLineage && (
-                                    <span className="support-lineage-dot" title="Lineage" />
-                                  )}
+                              {compact && canToggleGem ? (
+                                /* 모바일에서는 우클릭 대신 각 젬 셀 하단 1탭 버튼으로 즉시 활성/비활성을 전환한다. */
+                                <div
+                                  style={{
+                                    display: "inline-flex",
+                                    flexDirection: "column",
+                                    alignItems: "center",
+                                    gap: 3,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {socketButton}
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    aria-pressed={gem.enabled}
+                                    aria-label={t(
+                                      `${translateGem(state.game, gem.name).text} ${gem.enabled ? "비활성화" : "활성화"}`,
+                                      `${gem.enabled ? "Disable" : "Enable"} ${gem.name}`,
+                                    )}
+                                    onClick={() =>
+                                      sendGemPatch({
+                                        group: grp.index,
+                                        index: gemIdx + 1,
+                                        enabled: !gem.enabled,
+                                      })
+                                    }
+                                    style={{
+                                      padding: "2px 8px",
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      lineHeight: 1.3,
+                                      borderRadius: 999,
+                                      cursor: busy ? "not-allowed" : "pointer",
+                                      border: gem.enabled
+                                        ? "1px solid rgba(54, 181, 172, 0.65)"
+                                        : "1px dashed rgba(145, 134, 118, 0.45)",
+                                      background: gem.enabled
+                                        ? "rgba(28, 72, 70, 0.48)"
+                                        : "rgba(18, 16, 22, 0.72)",
+                                      color: gem.enabled ? "#8ee6e0" : "var(--text-muted)",
+                                    }}
+                                  >
+                                    {gem.enabled ? t("활성", "On") : t("꺼짐", "Off")}
+                                  </button>
                                 </div>
-                                <span className="support-socket-caption">
-                                  {translateGem(state.game, gem.name).text}
-                                </span>
-                                {!gem.support && <span className="skill-tag-pill is-linked-active">{activeBadge(gem)}</span>}
-                              </button>
+                              ) : (
+                                socketButton
+                              )}
                             </React.Fragment>
                           );
                         })}

@@ -550,6 +550,14 @@ export const SinAdvisorWidget: React.FC<Props> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [applyingKey, setApplyingKey] = useState<string | null>(null);
   const [appliedMap, setAppliedMap] = useState<Record<string, AppliedRecord>>({});
+  // 자유 입력 응답의 autoApply 제안을 즉시 적용하지 않고 1클릭 사용자 확인을 거친다.
+  const [pendingAutoApply, setPendingAutoApply] = useState<{
+    msgId: string;
+    cardKey: string;
+    title: string;
+    payload: SinApplyPayload;
+    measuredRevision: number | null;
+  } | null>(null);
   const [undoingKey, setUndoingKey] = useState<string | null>(null);
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
   const [highlightedCardId, setHighlightedCardId] = useState<string | null>(null);
@@ -776,6 +784,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     setMessages([buildWelcomeMessage()]);
     setMood(errorCount > 0 ? "warning" : "idle");
     setAppliedMap({});
+    setPendingAutoApply(null);
     setExpandedEvidence({});
     setPinnedPreviewKey(null);
     setHoveredPreviewKey(null);
@@ -946,6 +955,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     setInput("");
     setAsking(true);
     setMood("thinking");
+    setPendingAutoApply(null);
     setPinnedPreviewKey(null);
     setHoveredPreviewKey(null);
 
@@ -1012,7 +1022,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
         focusReferencedCard(res.referenceCardId);
       }
 
-      // 안전 규칙: 칩·슬래시·질문형은 자동 적용 금지. 명확한 단일 사용자 캐릭터 명령만 허용.
+      // 안전 규칙: 칩·슬래시·질문형은 자동 적용 금지. 사용자 자유 입력 명령도 즉시 덮어쓰지 않고 1클릭 확인 배너로 검증한다.
       const autoIdx =
         source === "user"
           ? recs.findIndex(
@@ -1026,50 +1036,18 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       if (
         autoIdx >= 0 &&
         mountedRef.current &&
-        !busyRef.current &&
         sessionIdRef.current === reqSessionId &&
         localRevRef.current === reqLocalRev
       ) {
         const target = recs[autoIdx];
         const autoKey = cardIdFor(sinMsgId, autoIdx, target);
-        setApplyingKey(autoKey);
-        try {
-          const appliedState = await onApplyRecommendation(
-            target.applyPayload!,
-            measuredRevision ?? undefined,
-          );
-          if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
-          if (appliedState) {
-            setAppliedMap((prev) => ({
-              ...prev,
-              [autoKey]: {
-                afterRevision: appliedState.history?.revision ?? null,
-                autoApplied: true,
-              },
-            }));
-            setMood("recommend");
-          }
-        } catch (applyErr) {
-          if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
-          const errText = applyErr instanceof Error ? applyErr.message : String(applyErr);
-          setMood("warning");
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `auto-err-${Date.now()}`,
-              role: "sin",
-              mood: "warning",
-              error: true,
-              text: isKo
-                ? `변경 적용에 실패했습니다: ${errText}`
-                : `Failed to apply change: ${errText}`,
-            },
-          ]);
-        } finally {
-          if (mountedRef.current && sessionIdRef.current === reqSessionId) {
-            setApplyingKey(null);
-          }
-        }
+        setPendingAutoApply({
+          msgId: sinMsgId,
+          cardKey: autoKey,
+          title: renderRecTitle(target).primary,
+          payload: target.applyPayload!,
+          measuredRevision,
+        });
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -1393,7 +1371,75 @@ export const SinAdvisorWidget: React.FC<Props> = ({
 
   return (
     <>
-      {/* 1. 닫힘 상태 런처 — hidden 모드에서는 캔버스에 아무것도 띄우지 않음 */}
+      {/* 1. 닫힘 상태 런처 — hidden 모드에서도 ⋯ 메뉴 없이 1클릭 복귀 가능한 최소 엣지 칩 제공 */}
+      {!open && presence === "hidden" && (
+        <div
+          style={{
+            position: "fixed",
+            right: 12,
+            bottom: isMobile && activeTab === "tree" ? 116 : 14,
+            zIndex: 45,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 4,
+            padding: "4px 6px",
+            borderRadius: 999,
+            background: "rgba(18, 16, 24, 0.9)",
+            border: "1px solid rgba(200, 165, 103, 0.42)",
+            boxShadow: "0 4px 14px rgba(0, 0, 0, 0.55)",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => onOpenChange(true)}
+            aria-label={t("씬 (Sin) 열기", "Open Sin Copilot")}
+            title={t("씬 (Sin) 열기 (Alt+S)", "Open Sin Copilot (Alt+S)")}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              border: "none",
+              background: "transparent",
+              color: "#e8dfc8",
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: "pointer",
+              padding: "1px 4px",
+            }}
+          >
+            <img
+              src={sinPortraitSmUrl}
+              alt=""
+              width={18}
+              height={18}
+              draggable={false}
+              style={{ borderRadius: "50%" }}
+            />
+            <span>{t("씬 열기", "Sin")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onPresenceChange("compact")}
+            aria-label={t("씬 플로팅 버튼 다시 표시", "Restore Sin floating button")}
+            title={t("씬 플로팅 버튼 다시 표시", "Restore Sin floating button")}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 20,
+              height: 20,
+              borderRadius: "50%",
+              border: "1px solid rgba(200, 165, 103, 0.35)",
+              background: "rgba(255, 255, 255, 0.05)",
+              color: "#d4b375",
+              cursor: "pointer",
+              padding: 0,
+            }}
+          >
+            <Eye size={11} />
+          </button>
+        </div>
+      )}
       {!open && presence === "compact" && (
         <button
           type="button"
@@ -1477,6 +1523,37 @@ export const SinAdvisorWidget: React.FC<Props> = ({
               </span>
               {errorCount > 0 && <span className="sin-error-badge">{errorCount}</span>}
             </button>
+            {customPos && (
+              /* 화면 구석으로 이동된 동행 스프라이트를 ⋯ 메뉴 없이 1클릭으로 기본 위치에 되돌린다. */
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleResetPosition();
+                }}
+                aria-label={t("씬 위치 초기화", "Reset Sin position")}
+                title={t("씬 기본 위치로 되돌리기", "Reset Sin position")}
+                style={{
+                  position: "absolute",
+                  top: 4,
+                  right: 4,
+                  zIndex: 3,
+                  width: 22,
+                  height: 22,
+                  borderRadius: "50%",
+                  border: "1px solid rgba(200, 165, 103, 0.55)",
+                  background: "rgba(15, 13, 20, 0.88)",
+                  color: "#f2d699",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+              >
+                <RotateCcw size={11} />
+              </button>
+            )}
           </div>
         )
       )}
@@ -1530,6 +1607,28 @@ export const SinAdvisorWidget: React.FC<Props> = ({
             </div>
 
             <div className="sin-cp-head-actions">
+              {presence === "hidden" && (
+                <button
+                  type="button"
+                  className="sin-cp-icon-btn"
+                  aria-label={t("씬 버튼 다시 표시", "Restore Sin button")}
+                  title={t("씬 플로팅 버튼 다시 표시", "Restore Sin floating button")}
+                  onClick={() => onPresenceChange("compact")}
+                >
+                  <Eye size={14} />
+                </button>
+              )}
+              {presence === "companion" && customPos && !isMobile && (
+                <button
+                  type="button"
+                  className="sin-cp-icon-btn"
+                  aria-label={t("씬 위치 초기화", "Reset Position")}
+                  title={t("씬 위치 초기화", "Reset Position")}
+                  onClick={handleResetPosition}
+                >
+                  <Move size={14} />
+                </button>
+              )}
               {/* 명시적 더보기(⋯) 메뉴 — 숨김/컴팩트/동행 전환 (hover 전용 금지) */}
               <div className="sin-cp-menu-wrap" ref={menuRef}>
                 <button
@@ -1606,6 +1705,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
                         setMessages([buildWelcomeMessage()]);
                         setMood(errorCount > 0 ? "warning" : "idle");
                         setAppliedMap({});
+                        setPendingAutoApply(null);
                         setPinnedPreviewKey(null);
                         setHoveredPreviewKey(null);
                         onUpdateSinOverlay?.(null);
@@ -1642,6 +1742,34 @@ export const SinAdvisorWidget: React.FC<Props> = ({
               </button>
             </div>
           </header>
+
+          {presence === "hidden" && (
+            <div
+              role="status"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "6px 12px",
+                background: "rgba(200, 165, 103, 0.1)",
+                borderBottom: "1px solid rgba(200, 165, 103, 0.28)",
+                fontSize: 11.5,
+                color: "#e6dec8",
+              }}
+            >
+              <span>{t("플로팅 씬 버튼이 숨김 모드입니다.", "Sin floating button is currently hidden.")}</span>
+              <button
+                type="button"
+                className="sin-btn-ghost"
+                onClick={() => onPresenceChange("compact")}
+                style={{ flexShrink: 0 }}
+              >
+                <Eye size={11} />
+                <span>{t("기본 버튼 복원", "Show Orb")}</span>
+              </button>
+            </div>
+          )}
 
           {/* 빌드 펄스 바 — 이미 로드된 BuildState만 사용 (엔진 호출 0) */}
           <div className="sin-pulse-strip sin-tabular" aria-label={t("현재 빌드 요약", "Current build pulse")}>
@@ -1782,6 +1910,71 @@ export const SinAdvisorWidget: React.FC<Props> = ({
                         ))}
                       </div>
                     )}
+
+                    {/* 사용자 명령 자동 적용 제안 시 즉시 덮어쓰지 않고 1클릭 확인 배너 표시 */}
+                    {pendingAutoApply &&
+                      pendingAutoApply.msgId === msg.id &&
+                      !appliedMap[pendingAutoApply.cardKey] && (
+                        <div
+                          role="region"
+                          aria-label={t("변경 적용 확인", "Confirm build change")}
+                          style={{
+                            marginTop: 8,
+                            padding: "8px 10px",
+                            borderRadius: 5,
+                            border: "1px solid rgba(200, 165, 103, 0.55)",
+                            background: "rgba(200, 165, 103, 0.12)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#f3dcab", fontWeight: 600 }}>
+                            <AlertTriangle size={13} />
+                            <span>
+                              {isStale
+                                ? t("빌드가 변경되어 재측정 후 적용할 수 있습니다.", "Build changed. Re-run before applying.")
+                                : t(
+                                    `“${pendingAutoApply.title}” 변경을 빌드에 적용할까요?`,
+                                    `Apply “${pendingAutoApply.title}” to your build?`,
+                                  )}
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="sin-btn-ghost"
+                              disabled={busy || applyingKey === pendingAutoApply.cardKey}
+                              onClick={() => setPendingAutoApply(null)}
+                            >
+                              <X size={11} />
+                              <span>{t("취소", "Cancel")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="sin-btn-primary"
+                              disabled={busy || isStale || applyingKey === pendingAutoApply.cardKey}
+                              onClick={() => {
+                                const target = pendingAutoApply;
+                                setPendingAutoApply(null);
+                                void handleApply(
+                                  target.cardKey,
+                                  target.payload,
+                                  target.measuredRevision,
+                                );
+                              }}
+                            >
+                              {applyingKey === pendingAutoApply.cardKey ? (
+                                <Loader2 size={11} className="spin" />
+                              ) : (
+                                <Check size={11} />
+                              )}
+                              <span>{t("적용하기", "Apply")}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                     {/* 구조화 4단 카드: 결론 → 전후 수치/위젯 → 근거 펼치기 → 미리보기·적용 */}
                     {msg.recommendations && msg.recommendations.length > 0 && (

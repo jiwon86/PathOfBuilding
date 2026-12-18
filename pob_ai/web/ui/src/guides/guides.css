@@ -203,6 +203,12 @@
   border-color: rgba(242, 132, 132, 0.78);
 }
 
+.gd-btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
 .gd-btn-primary:disabled,
 .gd-btn-secondary:disabled,
 .gd-btn-danger:disabled,
@@ -1330,6 +1336,27 @@
   color: #ffb8b8 !important;
   border-color: rgba(224, 108, 108, 0.52) !important;
   background: rgba(180, 52, 52, 0.22) !important;
+}
+
+/* 데스크톱에서는 상단 서브바의 전체 라벨·공유 도구를 사용하고, 모바일/태블릿 드로어 전용 CTA는 숨긴다. */
+.gd-subbar-label-mobile,
+.gd-drawer-fork-btn,
+.gd-drawer-mobile-only {
+  display: none;
+}
+
+.gd-drawer-mobile-like {
+  width: auto !important;
+  padding: 0 6px !important;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.gd-drawer-mobile-like.is-liked {
+  color: #ffb8b8;
+  border-color: rgba(224, 108, 108, 0.48);
+  background: rgba(180, 52, 52, 0.22);
 }
 
 .gd-reopen-rail-btn {
@@ -2827,6 +2854,12 @@
   color: #8ee09e;
 }
 
+.gd-save-pill.is-pending-republish {
+  border-color: rgba(230, 180, 82, 0.58);
+  background: rgba(212, 155, 56, 0.14);
+  color: #f6d488;
+}
+
 .gd-save-pill.is-error {
   border-color: rgba(224, 108, 108, 0.55);
   color: #ffb8b8;
@@ -3303,6 +3336,27 @@
 .gd-editor-vis-pending {
   font-size: 11px;
   color: #e2c282;
+}
+
+.gd-editor-vis-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(224, 108, 108, 0.48);
+  background: rgba(120, 32, 32, 0.2);
+  font-size: 11.5px;
+  color: #ffd6d6;
+}
+
+.gd-editor-vis-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .gd-editor-existing-list {
@@ -5220,6 +5274,10 @@
 .mybuilds-guide-status {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  line-height: 1;
   height: 18px;
   padding: 0 6px;
   border-radius: 3px;
@@ -5299,6 +5357,19 @@
     min-width: 0;
     z-index: 80;
     border-left: 0;
+  }
+
+  /* <=1100px 풀스크린 드로어 내부 헤더에서 즉시 PoB로 복사할 수 있게 노출하고, 의미 없는 넓히기 버튼은 숨긴다. */
+  .gd-drawer-fork-btn {
+    display: inline-flex;
+    height: 26px;
+    padding: 0 9px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .gd-drawer-wide-btn {
+    display: none;
   }
 }
 

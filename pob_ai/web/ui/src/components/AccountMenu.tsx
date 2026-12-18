@@ -201,14 +201,18 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const tr = (ko: string, en: string, ja: string) => (isKo ? ko : isJa ? ja : en);
   const { translateClass } = useGameI18n();
   const [drawerTab, setDrawerTab] = useState<"builds" | "guides" | "tokens">("builds");
-  // API 토큰 탭에 방금 발급한 평문 토큰이 떠 있는 동안에는 배경 클릭으로 드로어가 닫히지 않게 한다.
+  // API 토큰 탭에 방금 발급한 평문 토큰이 떠 있는 동안에는 배경 클릭·닫기·탭 전환 전에 확인 경고를 표시한다.
   const [tokenRevealPending, setTokenRevealPending] = useState(false);
+  const [pendingTokenLeave, setPendingTokenLeave] = useState<
+    { kind: "close" } | { kind: "tab"; tab: "builds" | "guides" } | null
+  >(null);
   const [query, setQuery] = useState("");
   const [gameFilter, setGameFilter] = useState<"all" | GameId>("all");
   const [confirmDeleteSid, setConfirmDeleteSid] = useState<string | null>(null);
   const [deletingSid, setDeletingSid] = useState<string | null>(null);
   const [confirmDeleteGuideId, setConfirmDeleteGuideId] = useState<string | null>(null);
   const [deletingGuideId, setDeletingGuideId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   // 다건 선택 삭제 상태 (활성 탭·현재 필터에 표시된 항목만 대상으로 동작한다)
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -224,7 +228,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const [nicknameError, setNicknameError] = useState<string | null>(null);
   const [avatarModalOpen, setAvatarModalOpen] = useState(false);
 
-  // 드로어가 닫히거나 탭이 전환되면 다건 선택 상태 및 아바타 모달을 초기화한다.
+  // 드로어가 닫히거나 탭이 전환되면 다건 선택 상태, 삭제 오류 및 아바타 모달을 초기화한다.
   useEffect(() => {
     if (!open) {
       setSelectMode(false);
@@ -232,6 +236,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       setConfirmBulkDelete(false);
       setBulkError(null);
       setBulkProgress(null);
+      setDeleteError(null);
+      setPendingTokenLeave(null);
       setAvatarModalOpen(false);
     }
   }, [open]);
@@ -242,7 +248,14 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
     setConfirmBulkDelete(false);
     setBulkError(null);
     setBulkProgress(null);
+    setDeleteError(null);
   }, [drawerTab]);
+
+  useEffect(() => {
+    if (!tokenRevealPending || drawerTab !== "tokens") {
+      setPendingTokenLeave(null);
+    }
+  }, [tokenRevealPending, drawerTab]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -315,6 +328,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       setSelectedIds([]);
       setConfirmBulkDelete(false);
       setBulkError(null);
+      setDeleteError(null);
       setSelectMode(true);
     }
   };
@@ -439,9 +453,12 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const handleConfirmDeleteGuide = async (guideId: string) => {
     if (!onDeleteGuide) return;
     setDeletingGuideId(guideId);
+    setDeleteError(null);
     try {
       await onDeleteGuide(guideId);
       setConfirmDeleteGuideId(null);
+    } catch (err) {
+      setDeleteError(formatApiError(err, isKo));
     } finally {
       setDeletingGuideId(null);
     }
@@ -458,11 +475,44 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
 
   const handleConfirmDelete = async (sid: string) => {
     setDeletingSid(sid);
+    setDeleteError(null);
     try {
       await onDeleteBuild(sid);
       setConfirmDeleteSid(null);
+    } catch (err) {
+      setDeleteError(formatApiError(err, isKo));
     } finally {
       setDeletingSid(null);
+    }
+  };
+
+  const requestCloseDrawer = () => {
+    if (bulkDeleting || avatarModalOpen) return;
+    if (drawerTab === "tokens" && tokenRevealPending) {
+      setPendingTokenLeave({ kind: "close" });
+      return;
+    }
+    onClose();
+  };
+
+  const requestSwitchTab = (nextTab: "builds" | "guides" | "tokens") => {
+    if (bulkDeleting || nextTab === drawerTab) return;
+    if (drawerTab === "tokens" && tokenRevealPending && nextTab !== "tokens") {
+      setPendingTokenLeave({ kind: "tab", tab: nextTab });
+      return;
+    }
+    setDrawerTab(nextTab);
+  };
+
+  const confirmTokenLeave = () => {
+    const action = pendingTokenLeave;
+    setPendingTokenLeave(null);
+    setTokenRevealPending(false);
+    if (!action) return;
+    if (action.kind === "close") {
+      onClose();
+    } else {
+      setDrawerTab(action.tab);
     }
   };
 
@@ -512,9 +562,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={t("내 계정 빌드", "My Account Builds")}
-      onClick={() => {
-        if (!bulkDeleting && !tokenRevealPending && !avatarModalOpen) onClose();
-      }}
+      onClick={requestCloseDrawer}
     >
       <aside className="mybuilds-drawer" onClick={(e) => e.stopPropagation()}>
         <header className="mybuilds-head">
@@ -634,7 +682,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
               type="button"
               className="topbar-icon-btn"
               disabled={bulkDeleting}
-              onClick={onClose}
+              onClick={requestCloseDrawer}
               aria-label={t("닫기", "Close")}
             >
               <X size={15} />
@@ -648,7 +696,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
             role="tab"
             aria-selected={drawerTab === "builds"}
             className={`mybuilds-tab-btn ${drawerTab === "builds" ? "is-active" : ""}`}
-            onClick={() => setDrawerTab("builds")}
+            onClick={() => requestSwitchTab("builds")}
           >
             <Cloud size={13} />
             <span>{t("내 빌드", "My Builds")}</span>
@@ -659,7 +707,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
             role="tab"
             aria-selected={drawerTab === "guides"}
             className={`mybuilds-tab-btn ${drawerTab === "guides" ? "is-active" : ""}`}
-            onClick={() => setDrawerTab("guides")}
+            onClick={() => requestSwitchTab("guides")}
           >
             <ScrollText size={13} />
             <span>{t("내 가이드", "My Guides")}</span>
@@ -670,12 +718,42 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
             role="tab"
             aria-selected={drawerTab === "tokens"}
             className={`mybuilds-tab-btn ${drawerTab === "tokens" ? "is-active" : ""}`}
-            onClick={() => setDrawerTab("tokens")}
+            onClick={() => requestSwitchTab("tokens")}
           >
             <KeyRound size={13} />
             <span>{tr("API 토큰", "API Tokens", "APIトークン")}</span>
           </button>
         </div>
+
+        {pendingTokenLeave && drawerTab === "tokens" && tokenRevealPending && (
+          <div className="mybuilds-token-leave-banner" role="alert">
+            <span>
+              {tr(
+                "방금 발급한 API 토큰은 지금만 확인할 수 있습니다. 복사하지 않고 이동하면 다시 볼 수 없습니다.",
+                "Your newly created API token is shown only once. If you leave before copying it, you cannot view it again.",
+                "新しく発行したAPIトークンは今回しか表示されません。コピーせずに移動すると二度と確認できません。",
+              )}
+            </span>
+            <div className="mybuilds-token-leave-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-gold"
+                onClick={() => setPendingTokenLeave(null)}
+              >
+                {tr("계속 보관하기", "Stay & copy", "戻ってコピー")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm mybuilds-del-yes"
+                onClick={confirmTokenLeave}
+              >
+                {pendingTokenLeave.kind === "close"
+                  ? tr("복사했음 · 닫기", "Leave & close", "破棄して閉じる")
+                  : tr("복사했음 · 탭 이동", "Leave tab", "破棄して移動")}
+              </button>
+            </div>
+          </div>
+        )}
 
         {drawerTab !== "tokens" && (
           <>
@@ -829,6 +907,11 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
               {selectMode && bulkError && (
                 <div className="mybuilds-bulk-error" role="alert">
                   {bulkError}
+                </div>
+              )}
+              {deleteError && (
+                <div className="mybuilds-bulk-error" role="alert">
+                  {deleteError}
                 </div>
               )}
             </div>
@@ -985,7 +1068,10 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                               type="button"
                               className="btn btn-sm"
                               disabled={isDeleting}
-                              onClick={() => setConfirmDeleteGuideId(null)}
+                              onClick={() => {
+                                setConfirmDeleteGuideId(null);
+                                setDeleteError(null);
+                              }}
                             >
                               {t("취소", "Cancel")}
                             </button>
@@ -997,7 +1083,10 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                             disabled={isDeleting}
                             title={t("가이드 삭제", "Delete guide")}
                             aria-label={t("가이드 삭제", "Delete guide")}
-                            onClick={() => setConfirmDeleteGuideId(g.guideId)}
+                            onClick={() => {
+                              setDeleteError(null);
+                              setConfirmDeleteGuideId(g.guideId);
+                            }}
                           >
                             <Trash2 size={13} />
                           </button>
@@ -1136,7 +1225,10 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                           type="button"
                           className="btn btn-sm"
                           disabled={isDeleting}
-                          onClick={() => setConfirmDeleteSid(null)}
+                          onClick={() => {
+                            setConfirmDeleteSid(null);
+                            setDeleteError(null);
+                          }}
                         >
                           {t("취소", "Cancel")}
                         </button>
@@ -1148,7 +1240,10 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                         disabled={isDeleting}
                         title={t("내 계정에서 빌드 삭제", "Delete build from account")}
                         aria-label={t("내 계정에서 빌드 삭제", "Delete build from account")}
-                        onClick={() => setConfirmDeleteSid(entry.sessionId)}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setConfirmDeleteSid(entry.sessionId);
+                        }}
                       >
                         <Trash2 size={13} />
                       </button>

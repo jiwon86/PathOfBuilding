@@ -130,18 +130,48 @@ body.phud-body-root,
   cursor: not-allowed;
 }
 
+.phud-lock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(206, 172, 108, 0.38);
+  background: rgba(28, 25, 36, 0.9);
+  color: var(--phud-gold-bright);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.phud-lock-btn:hover:not(:disabled) {
+  border-color: var(--phud-gold-bright);
+  background: rgba(110, 78, 33, 0.55);
+  color: #fff3d1;
+}
+
 .phud-lock-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 6px;
+  max-width: 72%;
+  padding: 2px 7px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   color: #fde68a;
-  background: rgba(120, 82, 24, 0.42);
-  border: 1px solid rgba(245, 208, 128, 0.45);
+  background: rgba(120, 82, 24, 0.48);
+  border: 1px solid rgba(245, 208, 128, 0.5);
   white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.phud-lock-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .phud-subbar {
@@ -264,6 +294,50 @@ body.phud-body-root,
   flex-direction: column;
 }
 
+/* 클릭 투과 잠금 전환 직후 복귀 동선 안내 인라인 토스트 */
+.phud-lock-toast {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  z-index: 20;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(245, 208, 128, 0.6);
+  background: rgba(14, 13, 20, 0.94);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
+  animation: phud-toast-in 0.16s ease-out;
+}
+
+.phud-lock-toast-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #fde68a;
+}
+
+.phud-lock-toast-desc {
+  font-size: 10px;
+  line-height: 1.45;
+  color: #e2dac9;
+}
+
+@keyframes phud-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .phud-empty {
   flex: 1;
   display: flex;
@@ -286,6 +360,22 @@ body.phud-body-root,
   margin: 0;
   line-height: 1.5;
   max-width: 290px;
+}
+
+.phud-empty-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  max-width: 310px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(206, 172, 108, 0.24);
+  background: rgba(206, 172, 108, 0.08);
+  color: #dfd4bd;
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-align: left;
 }
 
 .phud-btn {

@@ -306,6 +306,44 @@ def test_pageview_origin_headers_and_strict_body(tmp_path: Path) -> None:
         assert b"unique-pageview-" not in path.read_bytes()
 
 
+def test_engagement_is_anonymous_bounded_and_independent_of_pv(tmp_path: Path) -> None:
+    app = create_app(session_store_dir=tmp_path, public_mode=True)
+    url = "/api/metrics/engagement"
+    headers = {"Origin": ORIGIN, "X-PoB-Engagement": "1"}
+    batch = {"items": {"views": 3, "activeMs": 2000}}
+    with TestClient(app, base_url=ORIGIN) as client:
+        for bad in (PAGEVIEW_HEADERS, {**headers, "Origin": "https://other.example"}):
+            assert client.post(url, json=batch, headers=bad).status_code == 403
+        for invalid in (
+            {},
+            {"unknown": batch["items"]},
+            {"items": {"views": True, "activeMs": 0}},
+            {"items": {"views": 1, "activeMs": -1}},
+            {"items": {"views": 121, "activeMs": 0}},
+            {"site": {"views": 1, "activeMs": 0}},
+            {**batch, "tree": {"views": 1, "activeMs": 59000}},
+            {**batch, "sessionId": "sensitive-workspace-id"},
+        ):
+            assert client.post(url, json=invalid, headers=headers).status_code == 400
+        assert (
+            client.post(
+                url, json=batch, headers={**headers, "User-Agent": "Googlebot/2.1"}
+            ).status_code
+            == 204
+        )
+        assert client.post(url, json=batch, headers=headers).status_code == 204
+        _grant_account_cookie(client, tmp_path)
+        overview = client.get(ADMIN + "/overview").raise_for_status().json()
+        assert overview["summary"]["pv24h"] == overview["summary"]["uv24h"] == 0
+        assert overview["engagement"]["activeMs24h"] == 2000
+        items = next(
+            t for t in overview["engagement"]["tabs"] if t["screen"] == "items"
+        )
+        assert items["views24h"] == 3 and items["uv24h"] == 1
+    for path in tmp_path.glob("analytics.sqlite3*"):
+        assert b"sensitive-workspace-id" not in path.read_bytes()
+
+
 def test_pageview_limit_is_per_peer_and_excluded_from_operational_metrics(
     tmp_path: Path,
 ) -> None:

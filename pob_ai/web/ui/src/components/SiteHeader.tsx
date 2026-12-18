@@ -53,6 +53,18 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
     setMobileMenuOpen(false);
   }, [activeSection]);
 
+  // 모바일 드로어가 열린 상태에서 Escape 키를 누르면 닫는다.
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileMenuOpen]);
+
   const guidesHref = guideListPath(
     activeGame === "poe1" ? new URLSearchParams({ game: "poe1" }) : undefined,
   );
@@ -67,6 +79,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
   };
 
   return (
+    <>
     <header className="site-header" role="banner">
       <div className="site-header-inner">
         <div className="site-header-left">
@@ -121,23 +134,25 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             >
               <span>{tKey("nav.db", "DB")}</span>
             </a>
-            <a
-              href={CRAFT_ROUTE_PATH}
-              className={`site-nav-item is-craft ${activeSection === "craft" ? "is-active" : ""}`}
-              aria-current={activeSection === "craft" ? "page" : undefined}
-              title={tKey("nav.craft.title", "In-Game Currency & Omen Crafting Simulator")}
-              onClick={(e) => handleLinkClick(CRAFT_ROUTE_PATH, e)}
-            >
-              <span className="site-nav-craft-emblem" aria-hidden="true">
-                <Hammer size={14} className="site-nav-craft-icon" />
-                <span className="site-nav-craft-sparks">
-                  <i />
-                  <i />
-                  <i />
+            {activeGame !== "poe1" && (
+              <a
+                href={CRAFT_ROUTE_PATH}
+                className={`site-nav-item is-craft ${activeSection === "craft" ? "is-active" : ""}`}
+                aria-current={activeSection === "craft" ? "page" : undefined}
+                title={tKey("nav.craft.title", "In-Game Currency & Omen Crafting Simulator")}
+                onClick={(e) => handleLinkClick(CRAFT_ROUTE_PATH, e)}
+              >
+                <span className="site-nav-craft-emblem" aria-hidden="true">
+                  <Hammer size={14} className="site-nav-craft-icon" />
+                  <span className="site-nav-craft-sparks">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
                 </span>
-              </span>
-              <span>{tKey("nav.craft", "Craft")}</span>
-            </a>
+                <span>{tKey("nav.craft", "Craft")}</span>
+              </a>
+            )}
             <a
               href={WAR_ROUTE_PATH}
               className={`site-nav-item is-war ${activeSection === "war" ? "is-active" : ""}`}
@@ -221,8 +236,15 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
           </button>
         </div>
       </div>
+    </header>
 
-      {mobileMenuOpen && (
+    {mobileMenuOpen && (
+      <>
+        <div
+          className="site-mobile-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileMenuOpen(false)}
+        />
         <div className="site-mobile-drawer" role="region" aria-label={tKey("nav.mobileMenu.aria", "Mobile menu")}>
           <button
             type="button"
@@ -251,15 +273,17 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
           >
             {tKey("nav.db", "DB")}
           </a>
-          <a
-            href={CRAFT_ROUTE_PATH}
-            className={`site-mobile-link ${activeSection === "craft" ? "is-active" : ""}`}
-            aria-current={activeSection === "craft" ? "page" : undefined}
-            onClick={(e) => handleLinkClick(CRAFT_ROUTE_PATH, e)}
-          >
-            <Hammer size={14} className="site-nav-craft-icon" aria-hidden="true" />
-            <span>{tKey("nav.craft", "Craft")}</span>
-          </a>
+          {activeGame !== "poe1" && (
+            <a
+              href={CRAFT_ROUTE_PATH}
+              className={`site-mobile-link ${activeSection === "craft" ? "is-active" : ""}`}
+              aria-current={activeSection === "craft" ? "page" : undefined}
+              onClick={(e) => handleLinkClick(CRAFT_ROUTE_PATH, e)}
+            >
+              <Hammer size={14} className="site-nav-craft-icon" aria-hidden="true" />
+              <span>{tKey("nav.craft", "Craft")}</span>
+            </a>
+          )}
           <a
             href={WAR_ROUTE_PATH}
             className={`site-mobile-link ${activeSection === "war" ? "is-active" : ""}`}
@@ -289,7 +313,8 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             {tKey("nav.feedback", "Report Bug & Feedback")}
           </button>
         </div>
-      )}
-    </header>
+      </>
+    )}
+    </>
   );
 };

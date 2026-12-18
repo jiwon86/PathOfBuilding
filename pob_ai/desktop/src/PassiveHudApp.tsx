@@ -24,7 +24,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { DEFAULT_PASSIVE_HUD_HOTKEY, type OverlayLang } from "./overlayHotkeys";
+import { DEFAULT_PASSIVE_HUD_HOTKEY, DEFAULT_PRICE_HOTKEY, type OverlayLang } from "./overlayHotkeys";
 import type {
   PassiveGuideNode,
   PassiveGuidePayload,
@@ -38,6 +38,7 @@ type TreeGroupFilter = "main" | "ascendancy" | "all";
 
 interface HudConnectionSnapshot {
   paired?: boolean;
+  hotkey?: string;
   passiveHudHotkey?: string;
   passiveHudVisible?: boolean;
   passiveHudClickThrough?: boolean;
@@ -111,8 +112,10 @@ function isScopeUpgradeMessage(raw: string): boolean {
 
 export const PassiveHudApp: React.FC = () => {
   const [lang, setLang] = useState<OverlayLang>("ko");
+  const [overlayHotkey, setOverlayHotkey] = useState<string>(DEFAULT_PRICE_HOTKEY);
   const [hotkey, setHotkey] = useState<string>(DEFAULT_PASSIVE_HUD_HOTKEY);
   const [clickThrough, setClickThrough] = useState<boolean>(false);
+  const [lockToastVisible, setLockToastVisible] = useState<boolean>(false);
   const [opacity, setOpacity] = useState<number>(86);
   const [paired, setPaired] = useState<boolean>(false);
   const [guide, setGuide] = useState<PassiveGuidePayload | null>(null);
@@ -142,6 +145,8 @@ export const PassiveHudApp: React.FC = () => {
   const langRef = useRef<OverlayLang>(lang);
   langRef.current = lang;
   const wasVisibleRef = useRef<boolean>(false);
+  const prevClickThroughRef = useRef<boolean>(false);
+  const lockToastTimerRef = useRef<number | null>(null);
   const requestGenRef = useRef<number>(0);
 
   const t = useCallback(
@@ -196,6 +201,7 @@ export const PassiveHudApp: React.FC = () => {
         st.settings?.lang === "en" || st.settings?.lang === "ja" ? st.settings.lang : "ko";
       setLang(nextLang);
       langRef.current = nextLang;
+      if (st.hotkey) setOverlayHotkey(st.hotkey);
       if (st.passiveHudHotkey) setHotkey(st.passiveHudHotkey);
       if (typeof st.passiveHudVisible === "boolean") {
         wasVisibleRef.current = st.passiveHudVisible;
@@ -301,6 +307,35 @@ export const PassiveHudApp: React.FC = () => {
       setError(String(err));
     }
   }, [clickThrough]);
+
+  // 클릭 투과 모드 진입(false -> true) 시 해제 단축키·복귀 경로 토스트를 6초간 표시하고, 해제 시 즉시 닫는다.
+  useEffect(() => {
+    const prev = prevClickThroughRef.current;
+    prevClickThroughRef.current = clickThrough;
+    if (lockToastTimerRef.current !== null) {
+      window.clearTimeout(lockToastTimerRef.current);
+      lockToastTimerRef.current = null;
+    }
+    if (!clickThrough) {
+      setLockToastVisible(false);
+      return;
+    }
+    if (!prev && clickThrough) {
+      setLockToastVisible(true);
+      lockToastTimerRef.current = window.setTimeout(() => {
+        setLockToastVisible(false);
+        lockToastTimerRef.current = null;
+      }, 6000);
+    }
+  }, [clickThrough]);
+
+  useEffect(() => {
+    return () => {
+      if (lockToastTimerRef.current !== null) {
+        window.clearTimeout(lockToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleOpacityCommit = useCallback(async (val: number) => {
     const clamped = Math.max(40, Math.min(100, Math.round(val)));
@@ -574,16 +609,21 @@ export const PassiveHudApp: React.FC = () => {
           <div className="phud-actions" data-no-drag="true">
             <button
               type="button"
-              className="phud-icon-btn"
+              className="phud-lock-btn"
               onClick={() => void handleToggleClickThrough()}
               title={t(
-                `클릭 통과 잠금 (${hotkey}로 해제)`,
-                `Lock click-through (press ${hotkey} to unlock)`,
-                `クリックスルー固定 (${hotkey}で解除)`,
+                `클릭 투과 잠금 — 마우스가 게임으로 통과합니다 (${hotkey} · 트레이 · 오버레이에서 해제)`,
+                `Lock click-through — mouse passes through to game (unlock via ${hotkey}, tray, or overlay)`,
+                `クリック透過固定 — マウス操作がゲームへ透過します (${hotkey}・トレイ・オーバーレイで解除)`,
               )}
-              aria-label={t("클릭 통과 잠금", "Lock click-through", "クリックスルー固定")}
+              aria-label={t(
+                `클릭 투과 잠금 (${hotkey}로 해제)`,
+                `Lock click-through (press ${hotkey} to unlock)`,
+                `クリック透過固定 (${hotkey}で解除)`,
+              )}
             >
-              <Unlock size={12} />
+              <Unlock size={11} />
+              <span>{t("클릭 투과", "Click-through", "クリック透過")}</span>
             </button>
             <button
               type="button"
@@ -606,9 +646,22 @@ export const PassiveHudApp: React.FC = () => {
             </button>
           </div>
         ) : (
-          <span className="phud-lock-pill">
+          <span
+            className="phud-lock-pill"
+            title={t(
+              `클릭 투과 잠금 중 · ${hotkey} 또는 트레이 우클릭 / 오버레이 [HUD 잠금 해제]로 복귀`,
+              `Click-through locked · Press ${hotkey}, right-click tray, or click [Unlock HUD] in overlay`,
+              `クリック透過固定中 · ${hotkey}・トレイ右クリック・オーバーレイの[HUD ロック解除]で復帰`,
+            )}
+          >
             <Lock size={10} />
-            {t(`클릭 통과 · ${hotkey} 해제`, `Click-through · ${hotkey}`, `透過中 · ${hotkey} 解除`)}
+            <span>
+              {t(
+                `투과 잠금 · ${hotkey} / 트레이·오버레이 해제`,
+                `Locked · ${hotkey} / Tray·Overlay`,
+                `透過固定 · ${hotkey} / トレイ解除`,
+              )}
+            </span>
           </span>
         )}
       </header>
@@ -732,6 +785,27 @@ export const PassiveHudApp: React.FC = () => {
 
       {/* 본문 영역 */}
       <main className="phud-main">
+        {clickThrough && lockToastVisible && (
+          <div className="phud-lock-toast" role="status" aria-live="polite">
+            <div className="phud-lock-toast-head">
+              <Lock size={12} />
+              <strong>
+                {t(
+                  "클릭 투과 잠금됨 — 마우스가 게임으로 통과합니다",
+                  "Click-through locked — mouse passes through",
+                  "クリック透過が有効になりました",
+                )}
+              </strong>
+            </div>
+            <div className="phud-lock-toast-desc">
+              {t(
+                `해제 방법: ${hotkey} · 트레이 우클릭(패시브 HUD 클릭 통과 해제) · 오버레이 [HUD 잠금 해제]`,
+                `To unlock: ${hotkey} · Tray right-click (Unlock passive HUD) · Overlay [Unlock HUD]`,
+                `解除方法: ${hotkey} · トレイ右クリック(クリック透過を解除) · オーバーレイ [HUD ロック解除]`,
+              )}
+            </div>
+          </div>
+        )}
         {loading && !guide ? (
           <div className="phud-empty">
             <Loader2 size={18} className="spin" />
@@ -784,6 +858,33 @@ export const PassiveHudApp: React.FC = () => {
                     "オーバーレイ上部のドロップダウンからビルドを選択してください。",
                   )}
             </p>
+            <div className="phud-empty-hint">
+              <div>
+                {t(
+                  `• 오버레이 다시 열기: ${overlayHotkey} 또는 트레이 우클릭 → [오버레이 열기]`,
+                  `• Open overlay: ${overlayHotkey} or tray right-click → [Open overlay]`,
+                  `• オーバーレイを開く: ${overlayHotkey} またはトレイ右クリック → [オーバーレイを開く]`,
+                )}
+              </div>
+              <div>
+                {t(
+                  `• 이 HUD 열기/잠금 해제: ${hotkey} 또는 트레이 우클릭 → [패시브 가이드 HUD]`,
+                  `• Toggle/unlock HUD: ${hotkey} or tray right-click → [Passive guide HUD]`,
+                  `• HUD 開閉/解除: ${hotkey} またはトレイ右クリック → [パッシブガイド HUD]`,
+                )}
+              </div>
+            </div>
+            {!clickThrough && (
+              <button
+                type="button"
+                className="phud-btn"
+                disabled={loading}
+                onClick={() => void syncStateAndGuide()}
+              >
+                <RefreshCw size={11} className={loading ? "spin" : undefined} />
+                {t("상태 다시 확인", "Refresh status", "状態を再確認")}
+              </button>
+            )}
           </div>
         ) : tab === "map" ? (
           <div className="phud-map-wrap">
