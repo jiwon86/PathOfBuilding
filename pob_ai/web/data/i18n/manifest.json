@@ -57,8 +57,8 @@
             "statTemplates": 20527,
             "supportNamesAddedFromSource": 252
           },
-          "sha256": "5cf2217c2e7d6a48dfb757637345b2d5e31062433bc69ed72cbd57f363280391",
-          "sourceCacheFingerprintSha256": "673a95deed2760d498502c07c9dbe3cbadefe6b229f50533d8b3bd3e452e7a3d",
+          "sha256": "0b17c57e4dfdcad00fba6edcaa7786822f46fd422735cafe24b6cecc6ee45018",
+          "sourceCacheFingerprintSha256": "9e91bc5ceb1578bb686f00d0b207d188671f7be09659c19ac742324a7b9e3ff7",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",
@@ -121,7 +121,7 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 9148228,
+          "bytes": 9148330,
           "coverage": {
             "classes": 39,
             "exactStats": 32754,
@@ -135,12 +135,12 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 9519,
-            "statTemplates": 25436,
+            "statTemplates": 25437,
             "supportNamesAddedFromSource": 0,
             "tradeBases": 1104
           },
-          "sha256": "66d0163b1c4d99e4119d45c713e8eae43b0acec0ef740ae39544d52b8f879a3f",
-          "sourceCacheFingerprintSha256": "bf9ab986a2b6b3ac53825b9e6fda1b4dd3cb6ae35d47b635492ae603c7ff7d73",
+          "sha256": "604446fa95f8916eff998671d1c478543474ec257d9ea885fb4c832ef42d538d",
+          "sourceCacheFingerprintSha256": "00b660da6d40e18e71fea2c571b25bff8bb41617c950d4b9d2e82136ab928081",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",
