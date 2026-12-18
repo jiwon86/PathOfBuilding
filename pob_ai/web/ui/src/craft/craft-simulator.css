@@ -17,7 +17,12 @@
 
   display: flex;
   flex-direction: column;
-  min-height: calc(100dvh - 52px);
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   background:
     radial-gradient(ellipse 80% 50% at 30% 10%, rgba(165, 120, 56, 0.09), transparent 65%),
     linear-gradient(180deg, #0e0f14 0%, #090a0d 100%);
@@ -27,6 +32,7 @@
 
 /* 상단 커맨드 바 */
 .craft-sim-topbar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -283,10 +289,11 @@ select.craft-sim-select option {
 
 /* 메인 2단 그리드: 좌측 단일 아이템+툴팁·PoB 손익 / 우측 화폐·징조·확장형 에센스·룬 */
 .craft-sim-layout {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: minmax(380px, 0.94fr) minmax(0, 1.18fr);
   gap: 16px;
-  padding: 16px 18px 28px;
+  padding: 16px 18px 40px;
   max-width: 1580px;
   width: 100%;
   margin: 0 auto;
@@ -639,12 +646,12 @@ select.craft-sim-select option {
   height: 50px;
   padding: 4px;
   border-radius: 6px;
-  border: 1px solid rgba(148, 122, 78, 0.42);
+  border: 1px solid rgba(138, 122, 92, 0.3);
   background:
     radial-gradient(circle at 50% 45%, #232532 0%, #111219 78%);
   box-shadow:
     inset 0 2px 5px rgba(0, 0, 0, 0.78),
-    0 1px 0 rgba(255, 226, 172, 0.07);
+    0 1px 0 rgba(255, 226, 172, 0.06);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -655,45 +662,47 @@ select.craft-sim-select option {
 
 .craft-orb-socket:hover {
   /* 호버 시 위치 이동(translateY)은 하단 경계 1px 깜빡임을 유발하므로 테두리·광채만 강조한다 */
-  border-color: rgba(235, 198, 126, 0.92);
+  border-color: rgba(214, 184, 126, 0.68);
   box-shadow:
-    inset 0 0 12px rgba(226, 189, 120, 0.24),
-    0 0 8px rgba(226, 189, 120, 0.18);
-}
-
-.craft-orb-socket.is-held {
-  border-color: #f6d78e;
-  box-shadow:
-    0 0 0 2px rgba(238, 196, 110, 0.34),
-    inset 0 0 12px rgba(238, 196, 110, 0.25);
+    inset 0 0 10px rgba(214, 184, 126, 0.16),
+    0 0 6px rgba(214, 184, 126, 0.14);
 }
 
 .craft-orb-socket.is-inapplicable {
   opacity: 0.42;
 }
 
+/* 미선택 화폐의 등급(상급 II / 완벽 III)은 좌상단 뱃지와 은은한 배경 톤으로만 구분하고,
+   밝은 외곽 테두리는 실제 선택(.is-held) 상태에만 사용해 눌린 것처럼 보이는 오해를 방지한다. */
 .craft-orb-socket.tier-greater {
-  border-color: rgba(114, 174, 246, 0.56);
+  background: radial-gradient(circle at 50% 45%, #1d2433 0%, #101219 80%);
 }
 
 .craft-orb-socket.tier-perfect {
-  border-color: rgba(238, 184, 88, 0.75);
-  background: radial-gradient(circle at 50% 45%, #2d261d 0%, #13110e 80%);
+  background: radial-gradient(circle at 50% 45%, #26211a 0%, #12110f 80%);
 }
 
 .craft-orb-socket.is-desecrate-bone {
-  border-color: rgba(52, 211, 153, 0.48);
-  background: radial-gradient(circle at 50% 45%, #162b26 0%, #0d1413 82%);
+  border-color: rgba(52, 211, 153, 0.26);
+  background: radial-gradient(circle at 50% 45%, #152622 0%, #0d1312 82%);
 }
 
 .craft-orb-socket.is-desecrate-bone.tier-perfect {
-  border-color: rgba(110, 231, 183, 0.78);
-  background: radial-gradient(circle at 50% 45%, #1d3a31 0%, #0e1815 82%);
+  background: radial-gradient(circle at 50% 45%, #193029 0%, #0e1614 82%);
 }
 
 .craft-orb-socket.is-desecrate-bone.tier-special {
-  border-color: rgba(167, 139, 250, 0.78);
-  background: radial-gradient(circle at 50% 45%, #281f3c 0%, #120f1c 82%);
+  border-color: rgba(167, 139, 250, 0.3);
+  background: radial-gradient(circle at 50% 45%, #221b33 0%, #110f1a 82%);
+}
+
+/* 실제 클릭해 손에 집은 화폐만 선명한 민트/청록 링으로 강조해 미선택 등급과 100% 구분한다 */
+.craft-orb-socket.is-held,
+.craft-orb-socket.is-desecrate-bone.is-held {
+  border-color: #5eead4;
+  box-shadow:
+    0 0 0 2px rgba(94, 234, 212, 0.52),
+    inset 0 0 14px rgba(94, 234, 212, 0.26);
 }
 
 .craft-orb-tier-tag.is-lesser {
@@ -1819,6 +1828,7 @@ select.craft-sim-select option {
 }
 
 .craft-picker-shell {
+  flex-shrink: 0;
   max-width: 1480px;
   width: 100%;
   margin: 0 auto;

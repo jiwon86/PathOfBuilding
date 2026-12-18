@@ -1151,10 +1151,21 @@ test("베이스 선선택기(CraftBaseSelector) 필터·정렬·고정옵션 검
   assert.ok(mixedRaw.indexOf("maximum Life") < mixedRaw.indexOf("Fire Resistance"));
   assert.ok(mixedRaw.indexOf("maximum Mana") < mixedRaw.indexOf("Fire Resistance"));
 
-  // 6) 화폐 호버 깜빡임 방지 불변식: .craft-action-banner는 상시 고정 높이(38px)이고 .craft-orb-socket:hover는 translateY 이동을 쓰지 않는다
+  // 6) 화폐 호버 깜빡임 방지, 페이지 세로 스크롤 보장(.app-shell overflow:hidden 대응), 미선택 등급 테두리 오인 방지 불변식
   const cssSrc = fs
     .readFileSync(path.resolve(here, "../src/craft/craft-simulator.css"), "utf8")
     .replace(/\/\*[\s\S]*?\*\//g, "");
+  const pageBlock = cssSrc.match(/\.craft-sim-page\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(pageBlock, /min-height:\s*0/);
+  assert.match(pageBlock, /overflow-y:\s*auto/);
+  const tierPerfectBlock = cssSrc.match(/\.craft-orb-socket\.tier-perfect\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.doesNotMatch(tierPerfectBlock, /border-color:/);
+  const tierGreaterBlock = cssSrc.match(/\.craft-orb-socket\.tier-greater\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.doesNotMatch(tierGreaterBlock, /border-color:/);
+  assert.ok(
+    cssSrc.indexOf(".craft-orb-socket.is-held") > cssSrc.indexOf(".craft-orb-socket.tier-perfect"),
+    ".craft-orb-socket.is-held는 등급 규칙보다 뒤에 선언되어 선택 강조가 우선되어야 합니다",
+  );
   const bannerBlock = cssSrc.match(/\.craft-action-banner\s*\{[^}]*\}/)?.[0] ?? "";
   assert.match(bannerBlock, /height:\s*38px/);
   assert.match(bannerBlock, /overflow:\s*hidden/);
