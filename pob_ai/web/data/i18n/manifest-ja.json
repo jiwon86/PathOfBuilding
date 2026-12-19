@@ -34,7 +34,7 @@
       "dictionaries": {
         "ja": {
           "bytes": 7346090,
-          "cdnVersion": "1.0.0.5.2",
+          "cdnVersion": "1.0.0.5.3",
           "coverage": {
             "classes": 39,
             "exactStats": 17170,
@@ -58,7 +58,7 @@
         },
         "ja-clipboard": {
           "bytes": 1431946,
-          "cdnVersion": "1.0.0.5.2",
+          "cdnVersion": "1.0.0.5.3",
           "coverage": {
             "affixNames": 5250,
             "baseCandidates": 5500,
@@ -69,7 +69,7 @@
           "indexSha256": "9602bed98e9179312edc077a0920d33fc4bb345caf34ca7cfb77f8a6d275f983",
           "pobVersion": "0.26.0",
           "schemaVersion": 7,
-          "sha256": "e79bd2347e7b8a1c54b521fabe0893d4598b5f18c41434d310d435f5eb51ab41",
+          "sha256": "6a8e441e3fd97918102d4d361a0aaa953d372aaccbd2dd034e981c2cad622303",
           "sourceRevision": "3d6df1a6600976d50131baa5698e606f31e51db5",
           "sources": [
             "ggg-cdn",
